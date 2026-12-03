@@ -1,0 +1,8 @@
+# Runtime + development dependencies for the MEGN453 FEA solver.
+# Install with:  pip install -r requirements.txt
+# (equivalent:   pip install -e .[dev])
+gmsh>=4.11        # mesh generator; the PyPI wheel includes the Gmsh GUI and OpenCASCADE
+numpy>=1.24
+scipy>=1.10
+matplotlib>=3.7   # plotting (optional at runtime)
+pytest>=7         # tests
