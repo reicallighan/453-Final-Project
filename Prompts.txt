@@ -1,0 +1,18 @@
+Assigning Materials, Library and input options:
+Create a feature to input user defined material properties for a linear elastic material. Also integrate a native library that has material properties for a variety of basic metals. 
+
+Apply Boundary Conditions and initial loads:
+
+
+Apply Constitutive laws, 5 Ingredients:
+
+
+Solver:
+
+
+Results and Graphs:
+
+
+User Interface:
+
+
