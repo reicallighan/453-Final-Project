@@ -5,7 +5,7 @@ Apply Boundary Conditions and initial loads:
 
 
 Apply Constitutive laws, 5 Ingredients:
-
+- Check equilibrium and time step through each mesh object to solve
 
 Solver:
 
