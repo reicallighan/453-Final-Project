@@ -1,0 +1,245 @@
+"""Tests for the GUI's model layer (fea.gui.project) - no Qt needed."""
+
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from fea.gui.project import SHAPES, MeshSettings, Project
+from fea.materials import get_material
+
+ROOT = Path(__file__).resolve().parents[1]
+GEOMETRY = ROOT / "examples" / "geometry"
+
+
+@pytest.fixture
+def project():
+    p = Project()
+    yield p
+    p.close()
+
+
+def edges_at(project, x=None, y=None, centre=None):
+    out = []
+    for e in project.entities(1):
+        c = e.centroid
+        if x is not None and abs(c[0] - x) < 1e-5:
+            out.append(e.tag)
+        elif y is not None and abs(c[1] - y) < 1e-5 and x is None:
+            out.append(e.tag)
+        elif centre is not None and np.allclose(c[:2], centre, atol=1e-5):
+            out.append(e.tag)
+    return out
+
+
+@pytest.mark.parametrize("kind", list(SHAPES))
+def test_shapes_build_and_display(project, kind):
+    project.new_shape(kind)
+    assert project.model_dim == SHAPES[kind][1]
+    d = project.display_data()
+    assert len(d.faces) > 0 and len(d.lines) > 0
+    assert d.face_entity.shape == (len(d.faces),)
+    assert d.line_entity.shape == (len(d.lines),)
+    assert not d.is_mesh
+    for dim in range(project.model_dim + 1):
+        assert project.entities(dim)
+
+
+def test_entity_labels_and_measures(project):
+    project.new_shape("box", length=100, width=40, height=20)
+    faces = project.entities(2)
+    assert sorted(round(f.measure) for f in faces) == [800, 800, 2000, 2000, 4000, 4000]
+    assert "Face" in faces[0].label and "mm²" in faces[0].label
+    assert project.size == pytest.approx(np.sqrt(100**2 + 40**2 + 20**2), rel=1e-5)
+
+
+def test_plate_workflow_to_load_case(project):
+    project.new_shape("plate_with_hole", width=100, height=50, radius=10)
+    left, right, hole = edges_at(project, x=0), edges_at(project, x=100), edges_at(project, centre=(50, 25))
+    assert len(left) == len(right) == len(hole) == 1
+    project.add_fixture(1, left)
+    project.add_load("force", 1, right, 1000, (1, 0, 0))
+    project.add_load("pressure", 1, hole, 5.0)
+    project.set_material(get_material("6061"))
+    project.set_2d_settings(thickness=5)
+    mesh = project.generate_mesh(MeshSettings(size=4, order=2))
+    assert mesh.dim == 2 and "tri6" in mesh.element_types
+    lc = project.build_load_case()
+    assert lc.thickness == 5
+    forces = {d.label: d for d in lc.distributed_loads}
+    np.testing.assert_allclose(forces["fea_load_0"].resultant, [1000, 0], atol=1e-9)
+    np.testing.assert_allclose(forces["fea_load_1"].resultant, [0, 0], atol=1e-9)
+    assert lc.constrained_dofs()[0].size == 2 * mesh.group_nodes("fea_fixture_0").size
+    assert all(level == "ok" for level, _ in project.issues())
+
+
+def test_quads_and_rebuild_after_editing(project):
+    project.new_shape("rectangle", width=100, height=20)
+    project.add_fixture(1, edges_at(project, x=0), components="x")
+    mesh = project.generate_mesh(MeshSettings(size=5, quads=True))
+    assert "quad4" in mesh.element_types
+    lc = project.build_load_case()
+    assert lc.constrained_dofs()[0].size == mesh.group_nodes("fea_fixture_0").size   # x only
+    # editing fixtures/loads after meshing does not need a re-mesh
+    f = project.fixtures[0]
+    project.replace_item(f, project.make_fixture(1, f.tags, "xy", f.name))
+    project.add_load("traction", 1, edges_at(project, x=100), 2.0, (0, -1, 0))
+    lc = project.build_load_case()
+    np.testing.assert_allclose(lc.distributed_loads[0].resultant, [0, -2.0 * 20], atol=1e-9)
+    assert project.mesh_is_current
+    project.set_mesh_settings(MeshSettings(size=2))
+    assert not project.mesh_is_current
+    assert any("re-mesh" in msg for _, msg in project.issues())
+
+
+def test_point_force_split_between_points(project):
+    project.new_shape("box")
+    top_corners = [e.tag for e in project.entities(0) if abs(e.centroid[2] - 20) < 1e-6]
+    assert len(top_corners) == 4
+    project.add_fixture(2, [min(project.entities(2), key=lambda e: e.centroid[2]).tag])
+    project.add_load("force", 0, top_corners, 400, (0, 0, -1))
+    project.generate_mesh()
+    lc = project.build_load_case()
+    assert len(lc.point_loads) == 4
+    np.testing.assert_allclose(sum(p.force for p in lc.point_loads), [0, 0, -400])
+
+
+def test_validation_errors(project):
+    with pytest.raises(ValueError, match="open or create"):
+        project.add_fixture(1, [1])
+    project.new_shape("rectangle")
+    with pytest.raises(ValueError, match="select at least one"):
+        project.add_fixture(1, [])
+    with pytest.raises(ValueError, match="does not exist"):
+        project.add_fixture(1, [999])
+    with pytest.raises(ValueError, match="2D model has no z"):
+        project.add_fixture(1, [1], components="z")
+    with pytest.raises(ValueError, match="edges"):
+        project.add_load("pressure", 0, [1], 1.0)
+    with pytest.raises(ValueError, match="2D model has no z"):
+        project.add_load("force", 1, [1], 10, (0, 0, 1))
+    with pytest.raises(ValueError, match="non-zero"):
+        project.add_load("force", 1, [1], 0, (1, 0, 0))
+    with pytest.raises(ValueError, match="non-zero vector"):
+        project.add_load("force", 1, [1], 5, (0, 0, 0))
+    with pytest.raises(ValueError, match="unknown load"):
+        project.add_load("moment", 1, [1], 5, (1, 0, 0))
+    with pytest.raises(ValueError):
+        project.set_mesh_settings(MeshSettings(size=-1))
+    with pytest.raises(ValueError):
+        project.new_shape("plate_with_hole", width=10, height=10, radius=6)
+    with pytest.raises(ValueError):
+        project.new_shape("sphere")
+
+
+def test_negative_force_flips_direction(project):
+    project.new_shape("rectangle")
+    load = project.add_load("force", 1, [1], -50, (0, 1, 0))
+    assert load.magnitude == 50 and load.direction == (0.0, -1.0, 0.0)
+    assert "-Y" in load.describe()
+
+
+def test_inward_directions(project):
+    project.new_shape("plate_with_hole", width=100, height=50, radius=10)
+    hole = edges_at(project, centre=(50, 25))[0]
+    pts = np.array([[60.0, 25, 0], [50, 15.0, 0], [100, 25, 0]])
+    nrm = np.array([[1.0, 0, 0], [0, 1.0, 0], [1.0, 0, 0]])
+    tags = [hole, hole, edges_at(project, x=100)[0]]
+    p, inward = project.inward_directions(pts, nrm, 1, tags)
+    np.testing.assert_allclose(inward, [[1, 0, 0], [0, -1, 0], [-1, 0, 0]], atol=1e-9)
+
+
+def test_open_geo_with_named_groups(project):
+    project.open(GEOMETRY / "plate_with_hole.geo")
+    names = {g[0] for g in project.named_groups()}
+    assert {"left", "right", "hole", "plate"} <= names
+    project.generate_mesh()
+    assert {"left", "right"}.isdisjoint(g[0] for g in project.named_groups() if g[0].startswith("fea_"))
+
+
+def test_open_step_and_msh(project, tmp_path):
+    import gmsh
+
+    gmsh.model.add("w")
+    gmsh.model.occ.addBox(0, 0, 0, 1, 2, 3)
+    gmsh.model.occ.synchronize()
+    step = tmp_path / "part 1.step"
+    gmsh.write(str(step))
+    project.open(step)
+    assert project.model_dim == 3 and len(project.entities(2)) == 6
+    lo, hi = project.bounding_box()
+    np.testing.assert_allclose(hi - lo, [1, 2, 3], atol=1e-5)
+    project.generate_mesh(MeshSettings(size=0.5))
+    msh = tmp_path / "part.msh"
+    gmsh.option.setNumber("Mesh.SaveAll", 1)
+    gmsh.write(str(msh))
+    project.open(msh)
+    assert project.is_mesh_only and project.model_dim == 3
+    assert project.display_data().is_mesh
+    mesh = project.generate_mesh()
+    assert mesh.n_elements > 0
+
+
+def test_open_stl(project, tmp_path):
+    import gmsh
+
+    gmsh.model.add("s")
+    gmsh.model.occ.addBox(0, 0, 0, 10, 10, 10)
+    gmsh.model.occ.synchronize()
+    gmsh.model.mesh.generate(2)
+    stl = tmp_path / "box.stl"
+    gmsh.write(str(stl))
+    project.open(stl)
+    assert project.model_dim == 3
+    faces = project.entities(2)
+    assert len(faces) >= 6
+    project.add_fixture(2, [faces[0].tag])
+    mesh = project.generate_mesh(MeshSettings(size=2.5))
+    assert "tet4" in mesh.element_types
+    vol = sum(abs(v) for v in mesh.signed_measures("tet4"))
+    assert vol == pytest.approx(1000, rel=1e-6)
+    assert project.build_load_case().constrained_dofs()[0].size > 0
+
+
+def test_open_errors(project, tmp_path):
+    with pytest.raises(FileNotFoundError):
+        project.open(tmp_path / "missing.step")
+    bad = tmp_path / "x.dwg"
+    bad.write_text("nope")
+    with pytest.raises(ValueError, match="unsupported"):
+        project.open(bad)
+    broken = tmp_path / "broken.geo"
+    broken.write_text("Point(1) = {0,0,0;\n")
+    with pytest.raises(RuntimeError, match="could not read"):
+        project.open(broken)
+    project.new_shape("box")                                # still usable afterwards
+    assert project.model_dim == 3
+
+
+def test_sldprt_without_solidworks(project, tmp_path, monkeypatch):
+    import fea.cad_import as cad
+
+    part = tmp_path / "part.SLDPRT"
+    part.write_bytes(b"not really a part")
+    monkeypatch.setattr(cad, "solidworks_available", lambda: False)
+    with pytest.raises(RuntimeError, match="STEP"):
+        project.open(part)
+
+
+@pytest.mark.skipif(not os.environ.get("FEA_TEST_SLDPRT"),
+                    reason="starts SolidWorks; set FEA_TEST_SLDPRT=<path to a .sldprt solid part> to run")
+def test_sldprt_with_solidworks(project, tmp_path):
+    import shutil
+
+    from fea.cad_import import solidworks_available
+
+    if not solidworks_available():
+        pytest.skip("SolidWorks is not installed")
+    part = tmp_path / Path(os.environ["FEA_TEST_SLDPRT"]).name     # work on a copy
+    shutil.copy(os.environ["FEA_TEST_SLDPRT"], part)
+    project.open(part)
+    assert project.model_dim == 3 and project.name == part.name
+    assert len(project.entities(2)) > 0
+    project.add_fixture(2, [project.entities(2)[0].tag])
+    assert project.generate_mesh().n_elements > 0

@@ -6,6 +6,8 @@ info FILE      import a mesh / geometry through Gmsh, print a summary and a qual
 mesh FILE -o   generate (or re-generate) a mesh from geometry and write it to a .msh file
 gui [FILE]     open the Gmsh graphical user interface
 plot FILE      draw the mesh with matplotlib (window, or PNG with -o)
+app [FILE]     start the graphical FEA app (model view, fixtures, loads, materials, mesh)
+materials      list the built-in material library (E, nu, G, yield strength)
 version        print fea / gmsh / numpy / python versions
 
 Run ``python -m fea <command> -h`` for the options of each command.
@@ -71,7 +73,8 @@ def build_parser() -> argparse.ArgumentParser:
                f"  {_PROG} info examples/geometry/plate_with_hole.geo\n"
                f"  {_PROG} mesh examples/geometry/block_3d.geo -o block.msh --order 2\n"
                f"  {_PROG} plot examples/geometry/cantilever_quad.geo -o beam.png\n"
-               f"  {_PROG} gui examples/geometry/plate_with_hole.geo",
+               f"  {_PROG} gui examples/geometry/plate_with_hole.geo\n"
+               f"  {_PROG} materials --units GPa",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
@@ -104,6 +107,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", default=None, metavar="OUT.png",
                    help="save the figure (dpi 150) instead of opening a window")
     p.add_argument("--labels", action="store_true", help="annotate node and element tags")
+
+    p = sub.add_parser("app", help="start the FEA graphical interface",
+                       description="Open the MEGN453 FEA app: view the model, add fixtures and "
+                                   "loads, assign a material and mesh. FILE may be a STEP, IGES, "
+                                   "SolidWorks part, STL, .geo or .msh file.")
+    p.add_argument("file", metavar="FILE", nargs="?", default=None)
+    p.add_argument("--verbose", "-v", action="store_true", help="full tracebacks on errors")
+
+    p = sub.add_parser("materials", help="list the built-in material library",
+                       description="Print E, Poisson's ratio, G and yield strength of the "
+                                   "built-in materials, or of one material (NAME may be any "
+                                   "unique fragment of its name, e.g. 6061).")
+    p.add_argument("name", metavar="NAME", nargs="?", default=None,
+                   help="show only this material")
+    p.add_argument("--units", default="MPa", choices=("Pa", "kPa", "MPa", "GPa", "psi", "ksi"),
+                   help="stress unit for the table (default MPa)")
+    p.add_argument("--verbose", "-v", action="store_true", help=argparse.SUPPRESS)
 
     p = sub.add_parser("version", help="print versions")
     p.add_argument("--verbose", "-v", action="store_true", help=argparse.SUPPRESS)
@@ -174,6 +194,20 @@ def _cmd_plot(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_app(args: argparse.Namespace) -> int:
+    from fea.gui import run
+
+    return int(run(args.file) or 0)
+
+
+def _cmd_materials(args: argparse.Namespace) -> int:
+    from fea.materials import get_material, material_table
+
+    mats = None if args.name is None else [get_material(args.name)]
+    print(material_table(args.units, mats))
+    return 0
+
+
 def _cmd_version(args: argparse.Namespace) -> int:
     import platform
 
@@ -195,7 +229,7 @@ def _show_warning(message, category, filename, lineno, file=None, line=None) -> 
 
 
 _COMMANDS = {"info": _cmd_info, "mesh": _cmd_mesh, "gui": _cmd_gui, "plot": _cmd_plot,
-             "version": _cmd_version}
+             "app": _cmd_app, "materials": _cmd_materials, "version": _cmd_version}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -1,6 +1,8 @@
 """MEGN453 finite-element solver.
 
 Stage 1: access to Gmsh and import of Gmsh meshes (:mod:`fea.mesh`).
+Stage 2: linear-elastic material library (:mod:`fea.materials`).
+Stage 3: supports and loads (:mod:`fea.boundary_conditions`).
 
 Example
 -------
@@ -30,8 +32,16 @@ from .mesh import (
     open_gui,
     write_msh,
 )
+from .materials import MATERIAL_LIBRARY, Material, get_material, list_materials, material_table
+from .boundary_conditions import LoadCase
 
 __all__ = [
+    "LoadCase",
+    "MATERIAL_LIBRARY",
+    "Material",
+    "get_material",
+    "list_materials",
+    "material_table",
     "__version__",
     "ElementBlock",
     "ElementType",

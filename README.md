@@ -12,9 +12,10 @@ sets ("physical groups") for boundary conditions and loads.
 geometry (.geo / .step / GUI / Python)  ->  Gmsh mesh  ->  fea.mesh.Mesh  ->  (solver: next stages)
 ```
 
-Contents: [Setup](#setup-windows) · [Accessing Gmsh](#accessing-gmsh) ·
+Contents: [Setup](#setup-windows) · [**FEA app (GUI)**](#the-fea-app-gui) · [Accessing Gmsh](#accessing-gmsh) ·
 [Workflow](#recommended-workflow) · [Python quick start](#python-quick-start) ·
 [Data model](#data-model) · [Node ordering](#node-ordering) · [CLI](#command-line-reference) ·
+[Materials](#materials) · [Loads & BCs](#boundary-conditions-and-loads) ·
 [Examples](#examples) · [Tests](#running-the-tests) · [Gotchas](#gmsh-gotchas-read-this) ·
 [Next steps](#next-steps)
 
@@ -53,6 +54,51 @@ python  3.15.2  (...\.venv\Scripts\python.exe)
 
 If you do not activate the venv, call its interpreter directly:
 `.venv\Scripts\python.exe -m fea version`. On macOS/Linux use `source .venv/bin/activate`.
+
+## The FEA app (GUI)
+
+```bat
+python -m fea app                      &REM empty window
+python -m fea app part.step            &REM open a model directly
+```
+
+| Toolbar | What it does |
+|---|---|
+| **Open...** | STEP / IGES / BREP, SolidWorks `.sldprt`, STL, Gmsh `.geo` or `.msh` |
+| **New shape...** | rectangle or plate with hole (2D, x-y plane), box or cylinder (3D) |
+| **Select: Faces / Edges / Points** | what a click in the 3D view selects. Ctrl+click adds or removes, and clicking empty space clears |
+| **Add fixture** | fixed in all directions, or only in chosen directions (roller / slider) |
+| **Add load** | **Force** (N, total, with a direction), **Pressure** (MPa, normal to the surface, + pushes in) or **Traction** (MPa, with a direction) |
+| **Material library** | the built-in materials table (MPa / GPa / psi / ksi), add your own, assign one to the model |
+| **Mesh** | element size (automatic or set), linear / quadratic, triangles / quads (2D) |
+
+The sidebar lists the model, material, fixtures, loads and mesh. Double-click an item to
+edit it, press Delete to remove it, and select an item to highlight it in the view. The
+**Checks** panel below it says what is still missing (material, fixtures, loads, mesh).
+Mouse in the 3D view: left-drag rotates, right-drag zooms, middle-drag pans, **R** resets
+the view.
+
+How it works: fixtures and loads are attached to the geometry's faces, edges and
+points. When you mesh, the app turns each one into a Gmsh physical group, so the mesh
+carries the node and element sets. `Project.build_load_case()` (in `fea/gui/project.py`)
+turns them into a `LoadCase` for the solver.
+
+Notes:
+
+- **SolidWorks parts (`.sldprt`)** are a closed format. The app asks the installed
+  SolidWorks to export them to STEP in the background (about 10–60 s the first time; the
+  result is cached and the original file is opened read-only). On a PC without SolidWorks, use
+  *File > Save As > STEP AP214* in SolidWorks and open the `.step` file.
+- **STL** files are triangle meshes, not CAD. The app splits them into faces at sharp
+  edges (40°) so you can still pick faces, then re-meshes the inside.
+- **Units:** STEP / IGES / SolidWorks parts are read in millimetres. Everything else is
+  taken as millimetres too, with forces in N and pressures in MPa.
+- 2D models (x-y plane) have a thickness and a plane stress / strain setting: double-click
+  the *Thickness* line in the sidebar.
+- The GUI needs `PySide6`, `pyvista`, `pyvistaqt` (and `pywin32` for `.sldprt`), all in
+  `requirements.txt`. If Windows **Smart App Control** is on, the first start can take a
+  minute while Windows checks the new VTK files. A few VTK modules this app doesn't use
+  are blocked by it on this PC.
 
 ## Accessing Gmsh
 
@@ -223,6 +269,8 @@ Details: [docs/mesh_import.md](docs/mesh_import.md#node-ordering).
 | `python -m fea mesh FILE -o OUT.msh` | generate the mesh and write it (`--msh-version 4.1\|2.2`, `--binary`) |
 | `python -m fea plot FILE [-o OUT.png]` | plot the mesh (window, or PNG at 150 dpi); `--labels` shows tags |
 | `python -m fea gui [FILE]` | open the Gmsh GUI |
+| `python -m fea app [FILE]` | start the graphical FEA app |
+| `python -m fea materials [NAME] [--units GPa]` | list the material library (E, nu, G, yield strength) |
 | `python -m fea version` | print fea / gmsh / numpy / python versions |
 
 Options shared by `info`, `mesh` and `plot`:
@@ -248,6 +296,90 @@ python -m fea plot examples/geometry/cantilever_quad.geo -o beam.png
 Exit code 0 on success, 1 on an error (one-line message, e.g. missing file or Gmsh
 syntax error; add `--verbose` for the traceback). `info` exits 0 even if the mesh check
 finds problems - read the report.
+
+## Materials
+
+`fea.materials` holds isotropic, linear-elastic materials. **Units are MPa (N/mm²)**,
+which matches meshes in mm with forces in N.
+
+```python
+from fea.materials import Material, get_material, material_table
+
+steel = get_material("A36")              # any unique fragment: "6061", "al 6061-t6", "ss 304"
+steel.E, steel.nu, steel.G, steel.yield_strength   # (200000.0, 0.26, 79365.07..., 250.0)
+steel.in_units("GPa")                    # {'E': 200.0, 'nu': 0.26, 'G': 79.37, 'yield_strength': 0.25}
+
+my_alloy = Material("My alloy", E=150e3, nu=0.30, yield_strength=420)   # user-defined; G computed
+print(material_table("ksi"))             # whole library as a table
+```
+
+Built-in library (`python -m fea materials`), typical room-temperature values:
+
+| Material | E (MPa) | nu | G (MPa) | Yield (MPa) | Condition |
+|---|---:|---:|---:|---:|---|
+| Structural Steel ASTM A36 | 200,000 | 0.26 | 79,365 | 250 | hot rolled |
+| Steel AISI 1018 | 205,000 | 0.29 | 79,457 | 370 | cold drawn |
+| Steel AISI 4140 | 205,000 | 0.29 | 79,457 | 417 | annealed |
+| Stainless Steel 304 | 193,000 | 0.29 | 74,806 | 215 | annealed |
+| Aluminum 6061-T6 | 68,900 | 0.33 | 25,902 | 276 | T6 |
+| Aluminum 7075-T6 | 71,700 | 0.33 | 26,955 | 503 | T6 |
+| Aluminum 2024-T3 | 73,100 | 0.33 | 27,481 | 345 | T3 |
+| Titanium Ti-6Al-4V | 113,800 | 0.342 | 42,399 | 880 | Grade 5, annealed |
+| Copper C11000 | 115,000 | 0.31 | 43,893 | 69 | annealed |
+| Brass C26000 | 110,000 | 0.375 | 40,000 | 75 | annealed |
+
+G is computed as E / (2(1 + nu)), the relation an isotropic solver needs. Handbook
+(measured) G values are within a few percent of it. If you pass your own `G` that
+differs by more than 2 %, you get a warning, and the solver uses E and nu. Yield strength is the
+0.2 % offset tensile yield. Values come from MatWeb / ASM handbook data and are fine for
+coursework; check a certified source for real design.
+
+## Boundary conditions and loads
+
+`fea.boundary_conditions.LoadCase` collects supports and loads for one mesh and turns them
+into the global load vector and the list of constrained degrees of freedom (dof index =
+`node * ndim + component`, with x, y, z = 0, 1, 2).
+
+```python
+from fea import LoadCase, load_mesh
+
+mesh = load_mesh("examples/geometry/cantilever_quad.geo")   # groups: beam, fixed, tip, tip_top
+lc = LoadCase(mesh, thickness=10.0)              # thickness only matters in 2D (mm)
+
+lc.fix("fixed")                                  # clamp a physical group: ux = uy (= uz) = 0
+lc.point_load((0, -500), group="tip_top")        # N, at a Physical Point ...
+lc.point_load((0, -500), at=(200, 20))           # ... or at the node nearest to (x, y[, z])
+lc.distributed_load("tip", traction=(0, -2.0))   # MPa, any direction
+print(lc.summary())                              # supports, loads and their resultants
+F = lc.load_vector()                             # global force vector
+
+# other options
+# lc.fix("left", "x")                            # only some components (roller)
+# lc.displacement("tip", uy=-0.5)                # prescribed non-zero displacement (mm)
+# lc.distributed_load("hole", pressure=5.0)      # MPa, normal; + pushes into the body
+# lc.distributed_load("tip", total_force=(0, -400))              # N, spread uniformly
+# lc.distributed_load("right", pressure=lambda x: 0.01 * x[:, 1])  # varying with position
+
+# once the stiffness matrix K exists (next stage):
+# K_ff, F_f = lc.reduce(K)
+# u = lc.expand(scipy.sparse.linalg.spsolve(K_ff, F_f))
+# R = lc.reactions(K, u)                         # support reactions (n_nodes, ndim)
+```
+
+- Supports and distributed loads are applied to **physical groups**: Physical Curves in 2D
+  and Physical Surfaces in 3D for distributed loads, groups of any dimension for supports.
+  A point load needs a group with exactly one node (a Physical Point) or coordinates.
+- Distributed loads become *consistent* nodal forces: Gauss integration of N·t over the
+  boundary edges/faces. This works for first- and second-order elements, and the total
+  matches the applied load exactly. For a uniform load the end nodes of a line2 edge get ½ each,
+  and a line3 edge gets 1/6 – 2/3 – 1/6.
+- In 2D a traction or pressure acts on `edge length × thickness`. With the default
+  `thickness=1` it is a line load in N/mm.
+- Pressure uses the outward normal of the element next to each edge or face, so
+  pressure inside a hole correctly pushes outward.
+- Conflicting supports (same dof fixed to two different values) raise an error.
+
+See [`examples/load_case_demo.py`](examples/load_case_demo.py).
 
 ## Examples
 
@@ -311,13 +443,14 @@ Short version - details and fixes in [docs/mesh_import.md](docs/mesh_import.md#g
 
 Stage 1 delivers the mesh. Next stages of the project:
 
-1. **Materials and sections** - assign E, nu (plane stress/strain, thickness) per physical group.
+1. **Materials and sections** - the material library is done (`fea.materials`); still to do:
+   assign a material per physical group, plus plane stress/strain and thickness.
 2. **Element routines** - shape functions in Gmsh node order (from `local_coords`),
    Gauss quadrature, element stiffness `k_e` for tri3/tri6/quad4/tet4/tet10.
 3. **Assembly** - vectorized global stiffness in `scipy.sparse` (COO -> CSR) from the
    connectivity arrays.
-4. **Boundary conditions and loads** - Dirichlet on `group_nodes(...)`, tractions on
-   `group_elements(...)`, point loads on point groups.
+4. **Boundary conditions and loads** - done (`fea.boundary_conditions.LoadCase`); body
+   forces (gravity) are not implemented yet.
 5. **Solver** - `scipy.sparse.linalg.spsolve` (or an iterative solver for big 3D models).
 6. **Post-processing** - stresses/strains, and writing results back into Gmsh views
    (`gmsh.view.addModelData`) to look at them in the Gmsh GUI.

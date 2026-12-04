@@ -1,0 +1,122 @@
+"""Smoke tests of the Qt main window (rendered in a hidden window)."""
+
+import pytest
+
+pytest.importorskip("PySide6")
+pytest.importorskip("pyvistaqt")
+
+from PySide6 import QtCore, QtWidgets  # noqa: E402
+
+from fea.gui.main_window import MainWindow  # noqa: E402
+from fea.gui.project import Fixture, Load, MeshSettings  # noqa: E402
+from fea.materials import get_material  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+
+@pytest.fixture
+def window(app):
+    w = MainWindow()
+    w.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)   # render without popping up a window
+    w.resize(1200, 800)
+    w.show()
+    app.processEvents()
+    yield w
+    w.close()
+    app.processEvents()
+
+
+def display_point(viewer, xyz):
+    ren = viewer.plotter.renderer
+    ren.SetWorldPoint(*xyz, 1.0)
+    ren.WorldToDisplay()
+    x, y, _ = ren.GetDisplayPoint()
+    return int(round(x)), int(round(y))
+
+
+def test_empty_window(window):
+    assert not window.act_mesh.isEnabled()
+    assert "No model" in window.checks.item(0).text()
+
+
+def test_shape_pick_fixture_load_mesh(window, app):
+    window.project.new_shape("rectangle", width=100, height=20)
+    window._after_model_loaded()
+    assert window.act_mesh.isEnabled()
+    assert window.viewer.mode == 1                                # 2D -> edge selection
+
+    # click-picking: left edge midpoint in edge mode, the plate centre in face mode
+    left = [e.tag for e in window.project.entities(1) if abs(e.centroid[0]) < 1e-5][0]
+    assert window.viewer.pick(*display_point(window.viewer, (0.0, 10.0, 0.0))) == left
+    window.set_selection_mode(2)
+    assert window.viewer.pick(*display_point(window.viewer, (50.0, 10.0, 0.0))) == 1
+    window.set_selection_mode(1)
+
+    received = []
+    window.viewer.selectionChanged.connect(lambda d, t: received.append((d, t)))
+    window.viewer.set_selection(1, [left], emit=True)
+    assert received[-1] == (1, [left])
+
+    # fixture dialog follows the view selection and submits a Fixture
+    window.add_fixture()
+    dlg = window._open_dialog
+    assert dlg.picker.checked() == (1, [left])
+    dlg._submit()
+    app.processEvents()
+    assert len(window.project.fixtures) == 1 and isinstance(window.project.fixtures[0], Fixture)
+
+    # load dialog: force on the right edge
+    right = [e.tag for e in window.project.entities(1) if abs(e.centroid[0] - 100) < 1e-5][0]
+    window.add_load()
+    dlg = window._open_dialog
+    dlg.picker.set_checked(1, [right])
+    dlg.magnitude.setValue(250)
+    dlg.direction.setCurrentIndex(dlg.direction.findText("-Y"))
+    dlg._submit()
+    app.processEvents()
+    load = window.project.loads[0]
+    assert isinstance(load, Load) and load.direction == (0.0, -1.0, 0.0) and load.magnitude == 250
+
+    window.project.set_material(get_material("A36"))
+    window.project.generate_mesh(MeshSettings(size=5))
+    window.refresh(redraw=True)
+    assert window.viewer.data.is_mesh
+    tree_text = "\n".join(window.tree.topLevelItem(i).child(j).text(0)
+                          for i in range(window.tree.topLevelItemCount())
+                          for j in range(window.tree.topLevelItem(i).childCount()))
+    assert "Fixture-1" in tree_text and "Load-1" in tree_text and "A36" in tree_text and "nodes" in tree_text
+    assert all("Mesh" not in window.checks.item(i).text() or "elements" in window.checks.item(i).text()
+               for i in range(window.checks.count()))
+
+
+def test_load_dialog_kinds(window):
+    window.project.new_shape("box")
+    window._after_model_loaded()
+    window.add_load()
+    dlg = window._open_dialog
+    dlg.kind.setCurrentIndex(1)                                   # pressure
+    assert dlg.picker.dims == [2]
+    assert not dlg.form.isRowVisible(dlg.direction)
+    dlg.kind.setCurrentIndex(0)                                   # force
+    assert dlg.picker.dims == [0, 2]
+    dlg.direction.setCurrentIndex(dlg.direction.count() - 1)      # custom vector
+    assert dlg.form.isRowVisible(dlg.custom_widget)
+    dlg._submit()                                                 # nothing selected -> error text
+    assert "select at least one point / face" in dlg.error.text()
+    dlg.close()
+
+
+def test_material_dialog_assigns(window, app):
+    from fea.gui.dialogs import MaterialLibraryDialog
+
+    window.project.new_shape("box")
+    dlg = MaterialLibraryDialog(window.project, window)
+    dlg.table.selectRow(4)
+    dlg._assign()
+    assert window.project.material.name == "Aluminum 6061-T6"
+    dlg.units.setCurrentText("GPa")
+    assert dlg.table.item(4, 1).text() == "68.9"
+    dlg.close()
