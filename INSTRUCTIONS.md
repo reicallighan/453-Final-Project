@@ -1,0 +1,221 @@
+# MEGN453 FEA App: Team Instructions
+
+How to install the app, set up a model, and run and read an analysis. It covers 2D and 3D
+linear-elastic static analysis, from geometry to stress results.
+
+**Contents:** [1. Install](#1-install-once) · [2. Start](#2-start-the-app) ·
+[3. Run an analysis](#3-run-an-analysis-step-by-step) · [4. Read results](#4-read-the-results-correctly) ·
+[5. Units](#5-units) · [6. Troubleshooting](#6-troubleshooting) · [7. Not done yet](#7-not-done-yet) ·
+[8. For developers](#8-for-developers)
+
+---
+
+## 1. Install (once)
+
+You need:
+
+- **Windows 10 or 11.**
+- **Python 3.10 or newer** from <https://www.python.org/downloads/>. In the installer,
+  tick **"Add python.exe to PATH"**.
+- **Internet** the first time you start the app (it downloads about 400 MB of packages).
+- **SolidWorks** only if you want to open `.sldprt` files directly (see §3.1).
+
+Get the code. Pick one way:
+
+- **GitHub Desktop:** *File → Clone repository → reicallighan/453-Final-Project*.
+- **Command line:**
+  ```bat
+  git clone https://github.com/reicallighan/453-Final-Project.git
+  ```
+- **No git:** on GitHub, use *Code → Download ZIP* and unzip it.
+
+> Until the work is merged into `main`, switch to the branch **`feature/gmsh-mesh-import`**
+> (GitHub Desktop: *Current branch*; command line: `git checkout feature/gmsh-mesh-import`).
+
+## 2. Start the app
+
+Double-click **`FEA App.bat`** in the project folder.
+
+- **First start:** a black window sets everything up. This takes a few minutes, and then the
+  app opens. If Windows *Smart App Control* is on, the very first start can take an extra
+  minute while Windows checks the new files.
+- **After that:** the app opens directly.
+- **Shortcut:** drag a model file (`.step`, `.sldprt`, `.stl`...) onto `FEA App.bat` to open it
+  straight away.
+- **Desktop shortcut:** right-click `FEA App.bat` → *Show more options → Send to → Desktop*.
+
+## 3. Run an analysis, step by step
+
+![Main window: model tree on the left, 3D view on the right](docs/images/1_model_fixtures_loads.png)
+
+The **toolbar** runs left to right in the order you use it. The **sidebar** lists everything
+in the model; double-click an item to edit it, or press **Delete** to remove it. The **Checks**
+box shows what is still missing (yellow ⚠) before you can solve.
+
+### 3.1 Get a model
+
+- **Open...** accepts:
+  - **STEP / IGES** (`.step`, `.stp`, `.iges`): the best choice for CAD parts.
+  - **SolidWorks part** (`.sldprt`): works only on a PC with SolidWorks installed. The app asks
+    SolidWorks to convert the part in the background (10–60 s), and your file is not changed.
+    Without SolidWorks: in SolidWorks use *File → Save As → STEP AP214*.
+  - **STL** (`.stl`): works, but STL files have no units (the app assumes mm) and flat sides may
+    be split into several faces.
+  - **Gmsh files** (`.geo`, `.msh`).
+- **New shape...** makes a rectangle or plate with hole (2D), or a box or cylinder (3D), with
+  your dimensions. It's good for quick checks against hand calculations.
+
+### 3.2 Select where things go
+
+Choose **Select: Faces / Edges / Points** in the toolbar, then **click** in the 3D view.
+The selection turns yellow.
+
+- **Ctrl+click** adds or removes items from the selection.
+- **Clicking empty space** clears the selection.
+- Mouse: **left-drag** rotates, **right-drag** zooms, **middle-drag** pans, and **R** resets the view.
+
+2D models put fixtures and loads on **edges**. 3D models use **faces** (or points).
+
+### 3.3 Add fixtures (supports)
+
+Select the face, edge or point, then click **Add fixture**:
+
+- **Fixed (all directions):** a clamped support.
+- **Fixed in selected directions:** tick X, Y or Z to make a roller or slider (e.g. fix only Y).
+
+The dialog stays open while you click in the view; its list ticks whatever you select.
+Blue cones show fixtures.
+
+### 3.4 Add loads
+
+![Add load dialog](docs/images/2_add_load_dialog.png)
+
+Click **Add load** and pick one of these:
+
+| Type | Unit | Notes |
+|---|---|---|
+| **Force** | N | Pick a direction (±X/±Y/±Z or a custom vector). **Total** shares the force over everything selected; **Per item** gives *each* selected face, edge or point the full force, the same as SolidWorks' "Per item". |
+| **Pressure** | MPa | Acts perpendicular to the surface. Positive pushes **into** the part. |
+| **Traction** | MPa | Force per area in a direction you choose. |
+
+> ⚠ When you compare with SolidWorks, check its *Total* vs *Per item* setting. That alone can
+> make a factor-of-2 difference.
+
+Red arrows show loads.
+
+### 3.5 Assign a material
+
+![Material library](docs/images/3_material_library.png)
+
+Open **Material library**, pick a row and click **Assign to model**. You can switch units
+(MPa, GPa, psi, ksi). **New custom material...** adds your own (E, ν, yield, and density
+if you want gravity).
+
+**2D models only:** double-click *Thickness ...* in the sidebar to set the plate thickness and
+plane stress or plane strain.
+
+### 3.6 Mesh
+
+Click **Mesh**. The defaults are good: **quadratic** elements and an automatic size of about
+half the part's thinnest section.
+
+- **Smaller size:** more accurate, but slower.
+- **Avoid "Linear" elements.** They are far too stiff in bending: deflections can come out 3–5×
+  too small. The app warns you if you use them.
+
+### 3.7 Solve
+
+Click **Solve** (F5). In the dialog you can turn on **gravity** (self-weight). The part
+needs a material, at least one fixture, and at least one load (or gravity).
+
+### 3.8 Look at the results
+
+![Results view](docs/images/4_results_von_mises.png)
+
+- **Results view** panel (bottom left):
+  - **Show** chooses the result: displacement (total or X/Y/Z), von Mises stress, factor
+    of safety, principal stresses, Tresca, and any stress or strain component.
+  - **Deformed shape** draws the part bent, magnified by the "x" factor (exaggerated so you can
+    see it). The thin outline is the undeformed part.
+- **Sidebar → Results** lists max displacement, max von Mises, min factor of safety,
+  reactions and the equilibrium check.
+- **Solver report...** gives the full numbers: peaks, reactions, and all equilibrium and
+  compatibility checks of the governing equations.
+- **Model view** returns to editing. Changing anything marks the results "out of date";
+  solve again.
+
+### 3.9 Mesh convergence (recommended before trusting a result)
+
+![Convergence results](docs/images/5_convergence.png)
+
+Click **Convergence** (F6) and then **Run**. The app re-meshes finer where the error is
+highest, solves again, and repeats until the results change by less than 2 %. It then shows
+the table and graphs above, and the model shows the finest mesh's result.
+
+## 4. Read the results correctly
+
+- **Trust displacement and stresses *away from* sharp corners, point loads and fixed edges.**
+  The peak stress right at a fully fixed face corner or under a point load is a *stress
+  singularity*. It keeps rising as the mesh gets finer, in every FEA program. The convergence
+  study detects this and tells you. Report the stress a little away from those spots, or in
+  the middle of a span.
+- **Comparing with SolidWorks:** use the same force type (Total / Per item), material and
+  fixtures. Displacements should then agree to within about 1 %. On our test beam they matched
+  to 4 digits: 5.735 mm in both. Peak stresses at the fixed end will not match, for the reason
+  above.
+- **Factor of safety** = yield strength ÷ von Mises stress. Below 1 means yielding; the
+  sidebar marks it.
+
+## 5. Units
+
+| Quantity | Unit |
+|---|---|
+| Length, displacement | mm |
+| Force | N |
+| Stress, pressure, E, G | MPa (= N/mm²) |
+| Density | kg/m³ |
+| Gravity | m/s² |
+
+STEP, IGES and SolidWorks parts are read in mm automatically. **Keep STL files in mm.**
+
+## 6. Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| "Could not find Python" | Install Python 3.10+ from python.org with **Add to PATH** ticked, then start again. |
+| First start is very slow or seems stuck | Normal: the packages are downloading, and Windows Smart App Control is checking the new files. Give it a few minutes. |
+| App doesn't open / closes at once | Open `%LOCALAPPDATA%\megn453-fea\app.log` and send it to the team. |
+| `.sldprt` won't open | It needs SolidWorks on this PC. Otherwise export STEP from SolidWorks and open that. |
+| "Not held well enough" when solving | The part can still slide or spin. Add fixtures, e.g. fix one face fully. |
+| Results look far too stiff | You are probably on **Linear** elements. Mesh with **Quadratic**. |
+| Results differ from SolidWorks by 2× | Check SolidWorks' **Total vs Per item** force setting. |
+| Huge peak stress at a corner | A stress singularity (see §4). Read the stress away from the corner. |
+| Solve is slow | Larger element size, or fewer convergence iterations. 3D parts with more than 60k elements take minutes. |
+
+## 7. Not done yet
+
+Still to do from `Prompts.txt`:
+- moment loads
+- pinned / hinge supports
+- roller supports on faces that are not aligned with X, Y or Z
+- markers for the min/max stress location
+- a displacement graph
+- a SolidWorks-style green-to-red color scale
+
+## 8. For developers
+
+- **Code map:**
+  - `fea/mesh/`: Gmsh import
+  - `fea/materials.py`: material library
+  - `fea/boundary_conditions.py`: fixtures and loads
+  - `fea/solver.py`: the solver, built on the governing equations
+  - `fea/constitutive.py`: Hooke's law
+  - `fea/elements.py`: shape functions
+  - `fea/adaptivity.py`: convergence study
+  - `fea/gui/`: the app
+  - The full technical reference is [README.md](README.md).
+- **Run the tests** (about 30 s):
+  ```bat
+  .venv\Scripts\python.exe -m pytest -q
+  ```
+- **Script an analysis without the app:** see the *Solver* section of the README.

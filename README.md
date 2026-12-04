@@ -1,5 +1,7 @@
 # 453-Final-Project
 
+> **New here? Read [INSTRUCTIONS.md](INSTRUCTIONS.md)**: how to install, start (`FEA App.bat`) and use the FEA app, step by step.
+
 A finite-element (FEA) solver written in Python for the MEGN453 final project.
 
 **Stage 1 (this code): access to [Gmsh](https://gmsh.info) and import of meshes.**
@@ -15,7 +17,7 @@ geometry (.geo / .step / GUI / Python)  ->  Gmsh mesh  ->  fea.mesh.Mesh  ->  (s
 Contents: [Setup](#setup-windows) · [**FEA app (GUI)**](#the-fea-app-gui) · [Accessing Gmsh](#accessing-gmsh) ·
 [Workflow](#recommended-workflow) · [Python quick start](#python-quick-start) ·
 [Data model](#data-model) · [Node ordering](#node-ordering) · [CLI](#command-line-reference) ·
-[Materials](#materials) · [Loads & BCs](#boundary-conditions-and-loads) ·
+[Materials](#materials) · [Loads & BCs](#boundary-conditions-and-loads) · [Solver](#solver) ·
 [Examples](#examples) · [Tests](#running-the-tests) · [Gotchas](#gmsh-gotchas-read-this) ·
 [Next steps](#next-steps)
 
@@ -68,9 +70,11 @@ python -m fea app part.step            &REM open a model directly
 | **New shape...** | rectangle or plate with hole (2D, x-y plane), box or cylinder (3D) |
 | **Select: Faces / Edges / Points** | what a click in the 3D view selects. Ctrl+click adds or removes, and clicking empty space clears |
 | **Add fixture** | fixed in all directions, or only in chosen directions (roller / slider) |
-| **Add load** | **Force** (N, total, with a direction), **Pressure** (MPa, normal to the surface, + pushes in) or **Traction** (MPa, with a direction) |
+| **Add load** | **Force** (N with a direction; **Total** = shared by the selection, **Per item** = each selected point/edge/face gets the full force, like SolidWorks), **Pressure** (MPa, normal to the surface, + pushes in) or **Traction** (MPa, with a direction) |
 | **Material library** | the built-in materials table (MPa / GPa / psi / ksi), add your own, assign one to the model |
-| **Mesh** | element size (automatic or set), linear / quadratic, triangles / quads (2D) |
+| **Mesh** | element size (automatic = half the part's typical section thickness, so about 2 elements through thin sections) and **quadratic elements by default**. Linear elements (tri3/quad4/tet4) are far too stiff in bending; the Checks panel and Solve warn about them and about too-coarse meshes |
+| **Solve** | static analysis; results view, sidebar summary and solver report |
+| **Convergence** | automatic mesh convergence study (adaptive or uniform refinement) with table and charts |
 
 The sidebar lists the model, material, fixtures, loads and mesh. Double-click an item to
 edit it, press Delete to remove it, and select an item to highlight it in the view. The
@@ -315,18 +319,18 @@ print(material_table("ksi"))             # whole library as a table
 
 Built-in library (`python -m fea materials`), typical room-temperature values:
 
-| Material | E (MPa) | nu | G (MPa) | Yield (MPa) | Condition |
-|---|---:|---:|---:|---:|---|
-| Structural Steel ASTM A36 | 200,000 | 0.26 | 79,365 | 250 | hot rolled |
-| Steel AISI 1018 | 205,000 | 0.29 | 79,457 | 370 | cold drawn |
-| Steel AISI 4140 | 205,000 | 0.29 | 79,457 | 417 | annealed |
-| Stainless Steel 304 | 193,000 | 0.29 | 74,806 | 215 | annealed |
-| Aluminum 6061-T6 | 68,900 | 0.33 | 25,902 | 276 | T6 |
-| Aluminum 7075-T6 | 71,700 | 0.33 | 26,955 | 503 | T6 |
-| Aluminum 2024-T3 | 73,100 | 0.33 | 27,481 | 345 | T3 |
-| Titanium Ti-6Al-4V | 113,800 | 0.342 | 42,399 | 880 | Grade 5, annealed |
-| Copper C11000 | 115,000 | 0.31 | 43,893 | 69 | annealed |
-| Brass C26000 | 110,000 | 0.375 | 40,000 | 75 | annealed |
+| Material | E (MPa) | nu | G (MPa) | Yield (MPa) | Density (kg/m³) | Condition |
+|---|---:|---:|---:|---:|---:|---|
+| Structural Steel ASTM A36 | 200,000 | 0.26 | 79,365 | 250 | 7,850 | hot rolled |
+| Steel AISI 1018 | 205,000 | 0.29 | 79,457 | 370 | 7,870 | cold drawn |
+| Steel AISI 4140 | 205,000 | 0.29 | 79,457 | 417 | 7,850 | annealed |
+| Stainless Steel 304 | 193,000 | 0.29 | 74,806 | 215 | 8,000 | annealed |
+| Aluminum 6061-T6 | 68,900 | 0.33 | 25,902 | 276 | 2,700 | T6 |
+| Aluminum 7075-T6 | 71,700 | 0.33 | 26,955 | 503 | 2,810 | T6 |
+| Aluminum 2024-T3 | 73,100 | 0.33 | 27,481 | 345 | 2,780 | T3 |
+| Titanium Ti-6Al-4V | 113,800 | 0.342 | 42,399 | 880 | 4,430 | Grade 5, annealed |
+| Copper C11000 | 115,000 | 0.31 | 43,893 | 69 | 8,890 | annealed |
+| Brass C26000 | 110,000 | 0.375 | 40,000 | 75 | 8,530 | annealed |
 
 G is computed as E / (2(1 + nu)), the relation an isotropic solver needs. Handbook
 (measured) G values are within a few percent of it. If you pass your own `G` that
@@ -380,6 +384,67 @@ F = lc.load_vector()                             # global force vector
 - Conflicting supports (same dof fixed to two different values) raise an error.
 
 See [`examples/load_case_demo.py`](examples/load_case_demo.py).
+
+## Solver
+
+In the app, press **Solve** (F5). In Python:
+
+```python
+from fea import LoadCase, load_mesh, solve_static, get_material
+
+mesh = load_mesh("examples/geometry/cantilever_quad.geo")
+lc = LoadCase(mesh, thickness=10.0)
+lc.fix("fixed")
+lc.point_load((0, -500), group="tip_top")
+result = solve_static(lc, get_material("A36"), plane="stress")   # 2D: "stress" or "strain"
+# optional: gravity=(0, -9.81) [m/s^2], body_force=(X, Y) [N/mm^3], alpha=..., delta_T=...
+print(result.summary())               # peaks, reactions, equilibrium and compatibility checks
+result.displacement                    # (n_nodes, ndim) mm
+result.nodal_stress                    # (n_nodes, 6) [sxx, syy, szz, tyz, txz, txy] MPa
+result.von_mises, result.factor_of_safety, result.principal, result.tresca
+result.field("Stress XX")              # any of fea.solver.FIELDS
+```
+
+### The governing equations and where they are used
+
+| # | Equation | Where | How it is checked |
+|---|---|---|---|
+| 1 | **Equilibrium** ∂σxx/∂x + ∂τyx/∂y + ∂τzx/∂z + X = 0 (y, z alike) | Weak form (virtual work) **element by element**: kₑ = ∫BᵀDB dV, fₑ = ∫Nᵀ[X,Y,Z] dV + tractions, assembled into K u = F (`solver.solve_static`) | At every free node (K u − F = 0), for every element (its nodal forces and moments balance), globally (reactions + loads = 0) and point-wise inside each element (strong form: not exactly 0 in FEM; it shrinks as the mesh is refined) |
+| 2 | **Strain–displacement** εxx = ∂ux/∂x, …, εxy = ½(∂uy/∂x + ∂ux/∂y) | The B matrix: strain = B uₑ (`solver._B`) | Patch tests: uniform strain is reproduced exactly |
+| 3 | **Saint-Venant compatibility** (all six) | Satisfied automatically, since all strains come from one continuous displacement field | `result.compatibility()` evaluates all six equations at every element centre (2D: the in-plane one) |
+| 4 | **Hooke's law + thermal strain**, Form A (σ from ε) and Form B (ε from σ) | Form A gives D and the stresses, written out term by term in `constitutive.hooke_stress`; Form B is `hooke_strain` | Form B applied to the Form A stresses returns the strains (round trip ≈ 1e-16). Thermal: ΔT = 0 by default |
+
+Added on request (Mechanics of Materials): **plane stress / plane strain** (2D, from Form A/B
+with σzz = 0 or εzz = 0), **von Mises stress and factor of safety** (yield strength / σvm),
+**principal stresses and Tresca** (σ1 − σ3), and **gravity** ρg as the body force X, Y, Z
+(density from the material library).
+
+Verified against exact solutions (tests in `tests/test_solver.py`):
+- **Patch tests:** uniform tension is exact to round-off on every element type (tri3/6/10, quad4/8/9, tet4/10, hex8/20/27, wedge6).
+- **Cantilever:** tip deflection within 0.2 % of Timoshenko beam theory.
+- **Hanging bar:** under gravity, the tip deflection matches ρgL²/2E and the reactions equal the weight.
+- **Thick-walled cylinder:** under internal pressure, the radial displacement matches the Lamé solution.
+
+### Automatic mesh convergence
+
+In the app, click **Convergence** (F6). In Python, use `Project.run_convergence(...)` in `fea/gui/project.py`.
+
+The study solves, estimates the error, refines the mesh and solves again, until the chosen
+results change by less than the tolerance (default 2 %) between two meshes. The results
+window shows a table and charts of max displacement, strain energy, max von Mises and
+estimated error against the number of unknowns.
+
+- **Error estimate:** Zienkiewicz–Zhu (`fea/adaptivity.py`). It compares each element's stress
+  with the smoothed nodal stress, in the energy norm.
+- **Adaptive refinement** (default) shrinks elements only where the error is high, cutting it
+  by about 40 % per step, and never coarsens. Gmsh re-meshes from a background size field.
+  **Uniform** refinement shrinks every element by 0.7.
+- **Stops** at convergence, after the maximum number of iterations, at the element limit, or
+  when you press *Stop*.
+- **Stress singularities** (sharp inside corners, point loads, fixed edges) are detected: a peak
+  stress that keeps growing in the smallest elements is left out of the test, and the report
+  explains why. Real stress concentrations, e.g. at a hole, converge normally. On a plate with
+  a hole the study converges to the textbook peak (Kt ≈ 2.5 on the net section) in 3 meshes.
 
 ## Examples
 
@@ -451,6 +516,6 @@ Stage 1 delivers the mesh. Next stages of the project:
    connectivity arrays.
 4. **Boundary conditions and loads** - done (`fea.boundary_conditions.LoadCase`); body
    forces (gravity) are not implemented yet.
-5. **Solver** - `scipy.sparse.linalg.spsolve` (or an iterative solver for big 3D models).
+5. **Solver** - done (`fea.solver.solve_static`, see [Solver](#solver)).
 6. **Post-processing** - stresses/strains, and writing results back into Gmsh views
    (`gmsh.view.addModelData`) to look at them in the Gmsh GUI.
