@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import traceback
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -14,9 +15,13 @@ from .dialogs import (
     MeshDialog,
     ModelSettingsDialog,
     NewShapeDialog,
+    ConvergenceDialog,
+    ConvergenceResultsDialog,
+    ReportDialog,
+    SolveDialog,
 )
 from .project import DIM_NAMES, OPEN_FILE_FILTER, SOLIDWORKS_EXTENSIONS, Fixture, Load, Project
-from .viewer import COLOR_FIXTURE, COLOR_LOAD, ModelViewer
+from .viewer import COLOR_FIXTURE, COLOR_LOAD, ModelViewer, auto_scale
 
 ROLE_ITEM = QtCore.Qt.UserRole + 1
 
@@ -81,6 +86,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewer = ModelViewer(self, off_screen=off_screen)
         self.setCentralWidget(self.viewer)
         self._open_dialog: QtWidgets.QDialog | None = None
+        self.showing_results = False
+        self._scale: float | None = None
         self._thread: QtCore.QThread | None = None
         self._build_actions()
         self._build_sidebar()
@@ -117,6 +124,10 @@ class MainWindow(QtWidgets.QMainWindow):
                               "Ctrl+M", "Browse materials and assign one to the model")
         self.act_mesh = action("Mesh", self.mesh, _icon_from_text("#", "#008a17"), "Ctrl+G",
                                "Generate the finite-element mesh")
+        self.act_solve = action("Solve", self.solve, _icon_from_text("S", "#f47230"), "F5",
+                                "Run the static analysis and show the results")
+        self.act_conv = action("Convergence", self.convergence, _icon_from_text("C", "#00b894"), "F6",
+                               "Automatic mesh convergence: refine and re-solve until results settle")
         self.act_reset = action("Reset view", self.viewer.reset_view, _icon_from_text("R", "#5a6270"), "R",
                                 "Fit the model in the view")
         for a in (self.act_open, self.act_new):
@@ -133,7 +144,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.mode_actions[dim] = a
             tb.addAction(a)
         tb.addSeparator()
-        for a in (self.act_fix, self.act_load, self.act_mat, self.act_mesh):
+        for a in (self.act_fix, self.act_load, self.act_mat, self.act_mesh, self.act_solve, self.act_conv):
             tb.addAction(a)
         tb.addSeparator()
         tb.addAction(self.act_reset)
@@ -146,7 +157,7 @@ class MainWindow(QtWidgets.QMainWindow):
         m.addSeparator()
         m.addAction(action("Exit", self.close, shortcut="Ctrl+Q"))
         m = self.menuBar().addMenu("&Model")
-        for a in (self.act_fix, self.act_load, self.act_mat, self.act_mesh):
+        for a in (self.act_fix, self.act_load, self.act_mat, self.act_mesh, self.act_solve, self.act_conv):
             m.addAction(a)
         m.addAction(action("2D settings (thickness)...", self.model_settings))
         m = self.menuBar().addMenu("&View")
@@ -174,22 +185,63 @@ class MainWindow(QtWidgets.QMainWindow):
         self.checks.setFocusPolicy(QtCore.Qt.NoFocus)
         self.checks.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
         layout.addWidget(self.checks, 1)
+        layout.addWidget(self._build_results_panel())
         dock.setWidget(w)
         dock.setMinimumWidth(310)
         self.addDockWidget(QtCore.Qt.LeftDockWidgetArea, dock)
+
+    def _build_results_panel(self) -> QtWidgets.QGroupBox:
+        box = QtWidgets.QGroupBox("Results view")
+        form = QtWidgets.QFormLayout(box)
+        self.field_combo = QtWidgets.QComboBox()
+        self.field_combo.currentTextChanged.connect(lambda _t: self._show_results())
+        self.deformed = QtWidgets.QCheckBox("Deformed shape")
+        self.deformed.setChecked(True)
+        self.deformed.toggled.connect(lambda _c: self._show_results())
+        self.scale_spin = QtWidgets.QDoubleSpinBox()
+        self.scale_spin.setRange(0.0, 1e9)
+        self.scale_spin.setDecimals(3)
+        self.scale_spin.setKeyboardTracking(False)
+        self.scale_spin.setPrefix("x ")
+        self.scale_spin.valueChanged.connect(self._scale_changed)
+        self.edges_box = QtWidgets.QCheckBox("Mesh edges")
+        self.edges_box.setChecked(True)
+        self.edges_box.toggled.connect(lambda _c: self._show_results())
+        row = QtWidgets.QHBoxLayout()
+        self.view_btn = QtWidgets.QPushButton("Model view")
+        self.view_btn.clicked.connect(self._toggle_view)
+        report = QtWidgets.QPushButton("Solver report...")
+        report.clicked.connect(self.show_report)
+        row.addWidget(self.view_btn)
+        row.addWidget(report)
+        form.addRow("Show", self.field_combo)
+        form.addRow(self.deformed, self.scale_spin)
+        form.addRow(self.edges_box)
+        form.addRow(row)
+        box.setVisible(False)
+        self.results_box = box
+        return box
 
     # ------------------------------------------------------------------ refresh
     def refresh(self, *, redraw: bool = False, reset_camera: bool = False) -> None:
         p = self.project
         has = p.has_model
-        for a in (self.act_fix, self.act_load, self.act_mat, self.act_mesh, self.act_reset):
+        for a in (self.act_fix, self.act_load, self.act_mat, self.act_mesh, self.act_solve, self.act_conv,
+                  self.act_reset):
             a.setEnabled(has)
+        if self.showing_results and not p.result_is_current:
+            self.showing_results = False      # the model changed: back to the model view
+            redraw = True
         for a in self.mode_actions.values():
             a.setEnabled(has)
-        if redraw:
+        if self.showing_results:
+            self._show_results()
+        elif redraw:
             self.viewer.set_project(p, reset_camera=reset_camera)
         else:
             self.viewer.refresh_annotations()
+        self.results_box.setVisible(p.result_is_current)
+        self.view_btn.setText("Model view" if self.showing_results else "Results view")
         self._fill_tree()
         self._fill_checks()
         self.setWindowTitle(f"MEGN453 FEA - {p.name}" if has else "MEGN453 FEA")
@@ -250,11 +302,38 @@ class MainWindow(QtWidgets.QMainWindow):
         child(ms, f"Size {size}, {'quadratic' if s.order == 2 else 'linear'}"
                   + (", quads" if s.quads and p.model_dim == 2 else ""), ("mesh", None))
         if p.mesh is not None:
+            if p.mesh_note:
+                child(ms, f"Mesh from {p.mesh_note}", ("convergence", None))
             types = ", ".join(f"{len(b)} {b.name}" for b in p.mesh.domain_blocks())
             child(ms, f"{p.mesh.n_nodes} nodes, {types}" + ("" if p.mesh_is_current else "  (out of date)"),
                   ("mesh", None))
         else:
             child(ms, "(not meshed)", ("mesh", None))
+        rs = section("Results", _icon_from_text("S", "#f47230"))
+        if p.result is None:
+            child(rs, "(not solved - Solve button)", ("results", None))
+        else:
+            r = p.result
+            stale = "" if p.result_is_current else "  (out of date)"
+            d, _ = r.peak("Displacement magnitude")
+            vm, _ = r.peak("von Mises stress")
+            fos, _ = r.peak("Factor of safety")
+            pr = r.principal
+            child(rs, f"Max displacement {d:.4g} mm{stale}", ("results", "Displacement magnitude"))
+            child(rs, f"Max von Mises {vm:.4g} MPa", ("results", "von Mises stress"))
+            child(rs, f"Min factor of safety {fos:.3g}" + ("  (YIELDS)" if fos < 1 else ""),
+                  ("results", "Factor of safety"))
+            child(rs, f"σ1 max {pr[:, 0].max():.4g} MPa, σ3 min {pr[:, 2].min():.4g} MPa",
+                  ("results", "Max principal stress (σ1)"))
+            R = r.reactions.sum(axis=0)
+            child(rs, "Reactions ΣR = (" + ", ".join(f"{x:.4g}" for x in R) + ") N", ("report", None))
+            if p.convergence is not None and p.result_is_current:
+                st = p.convergence
+                child(rs, ("✓ Converged" if st.converged else "⚠ Not converged") + f" in {len(st.steps)} meshes",
+                      ("convergence", None), st.reason)
+            ok = r.checks["global"] < 1e-8 and r.checks["nodal"] < 1e-8
+            child(rs, ("✓" if ok else "⚠") + f" Equilibrium (residual {max(r.checks['global'], r.checks['nodal']):.1e})",
+                  ("report", None), "Double-click for the full solver report")
 
     def _fill_checks(self) -> None:
         self.checks.clear()
@@ -432,7 +511,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _item_submitted(self, new, old) -> None:
         if old is None:
-            (self.project.fixtures if isinstance(new, Fixture) else self.project.loads).append(new)
+            self.project.add_item(new)
         else:
             self.project.replace_item(old, new)
         self.viewer.set_selection(self.viewer.mode, [])
@@ -442,12 +521,14 @@ class MainWindow(QtWidgets.QMainWindow):
     def add_fixture(self, fixture: Fixture | None = None) -> None:
         if not self._require_model():
             return
+        self.show_model_view()
         self._show_item_dialog(FixtureDialog(self.project, fixture if isinstance(fixture, Fixture) else None,
                                              selection=self.viewer.selection, parent=self))
 
     def add_load(self, load: Load | None = None) -> None:
         if not self._require_model():
             return
+        self.show_model_view()
         self._show_item_dialog(LoadDialog(self.project, load if isinstance(load, Load) else None,
                                           selection=self.viewer.selection, parent=self))
 
@@ -490,10 +571,193 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as exc:
             self._error("Meshing failed", exc)
             return
+        self.showing_results = False
         self.viewer.set_selection(self.viewer.mode, [])
         self.refresh(redraw=True)
         types = ", ".join(f"{len(b)} {b.name}" for b in mesh.domain_blocks())
         self.statusBar().showMessage(f"Meshed: {mesh.n_nodes} nodes, {types}", 10000)
+
+    # ------------------------------------------------------------------ solve & results
+    def solve(self) -> None:
+        if not self._require_model():
+            return
+        p = self.project
+        missing = []
+        if p.material is None:
+            missing.append("assign a material (Material library)")
+        if not p.fixtures:
+            missing.append("add at least one fixture")
+        if missing:
+            QtWidgets.QMessageBox.information(self, "Solve", "Before solving, " + " and ".join(missing) + ".")
+            return
+        if p.mesh is None or not p.mesh_is_current:
+            if QtWidgets.QMessageBox.question(self, "Solve", "The model is not meshed (or the mesh settings "
+                                              "changed). Mesh it now with the current settings?") != QtWidgets.QMessageBox.Yes:
+                return
+            try:
+                with self._busy("Meshing..."):
+                    p.generate_mesh()
+            except Exception as exc:
+                self._error("Meshing failed", exc)
+                return
+        if p.has_linear_elements() and not p.is_mesh_only:
+            box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Warning, "Linear elements",
+                                        "The mesh uses linear elements (tri3 / quad4 / tet4). They are too "
+                                        "stiff in bending: deflections and stresses can come out several "
+                                        "times too small.\n\nRe-mesh with quadratic elements first?",
+                                        parent=self)
+            remesh = box.addButton("Re-mesh quadratic", QtWidgets.QMessageBox.AcceptRole)
+            anyway = box.addButton("Solve anyway", QtWidgets.QMessageBox.DestructiveRole)
+            box.addButton(QtWidgets.QMessageBox.Cancel)
+            box.setDefaultButton(remesh)
+            box.exec()
+            if box.clickedButton() is remesh:
+                try:
+                    with self._busy("Meshing (quadratic)..."):
+                        p.generate_mesh(replace(p.mesh_settings, order=2))
+                except Exception as exc:
+                    self._error("Meshing failed", exc)
+                    return
+                self.refresh(redraw=True)
+            elif box.clickedButton() is not anyway:
+                return
+        dlg = SolveDialog(p, self)
+        if not dlg.exec():
+            return
+        try:
+            dlg.apply()
+            with self._busy(f"Solving ({p.mesh.n_nodes * p.ndim} unknowns)..."):
+                result = p.solve()
+        except Exception as exc:
+            self._error("Solve failed", exc)
+            self.refresh()
+            return
+        self._scale = None
+        fields = result.available_fields()
+        self.field_combo.blockSignals(True)
+        current = self.field_combo.currentText()
+        self.field_combo.clear()
+        self.field_combo.addItems(fields)
+        self.field_combo.setCurrentText(current if current in fields else "von Mises stress")
+        self.field_combo.blockSignals(False)
+        self.showing_results = True
+        self.refresh()
+        fos, _ = result.peak("Factor of safety")
+        vm, _ = result.peak("von Mises stress")
+        d, _ = result.peak("Displacement magnitude")
+        self.statusBar().showMessage(f"Solved: max displacement {d:.4g} mm, max von Mises {vm:.4g} MPa, "
+                                     f"min factor of safety {fos:.3g}", 15000)
+
+    def convergence(self) -> None:
+        if not self._require_model():
+            return
+        p = self.project
+        missing = []
+        if p.material is None:
+            missing.append("assign a material")
+        if not p.fixtures:
+            missing.append("add at least one fixture")
+        if not p.loads and not p.gravity_on:
+            missing.append("add a load")
+        if missing:
+            QtWidgets.QMessageBox.information(self, "Mesh convergence", "Before the study, " + " and ".join(missing) + ".")
+            return
+        if p.is_mesh_only:
+            QtWidgets.QMessageBox.information(self, "Mesh convergence", "This model was opened from a .msh file, "
+                                              "so there is no geometry to re-mesh.")
+            return
+        dlg = ConvergenceDialog(p, self)
+        if not dlg.exec():
+            return
+        opts = dlg.options()
+        progress = QtWidgets.QProgressDialog("Solving the first mesh...", "Stop", 0, opts["max_iterations"], self)
+        progress.setWindowTitle("Mesh convergence")
+        progress.setWindowModality(QtCore.Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+        QtWidgets.QApplication.processEvents()
+
+        def report(step):
+            change = "" if step.change_displacement is None else \
+                f", change {100 * step.change_displacement:.2f} % (displacement)"
+            progress.setValue(step.iteration)
+            progress.setLabelText(f"Mesh {step.iteration}: {step.n_elements:,} elements, max displacement "
+                                  f"{step.max_displacement:.5g} mm, max von Mises {step.max_von_mises:.4g} MPa"
+                                  f"{change}\nRefining and solving the next mesh...")
+            QtWidgets.QApplication.processEvents()
+            return not progress.wasCanceled()
+
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            study = p.run_convergence(progress=report, **opts)
+        except Exception as exc:
+            progress.close()
+            self._error("Mesh convergence failed", exc)
+            self.refresh(redraw=True)
+            return
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        progress.close()
+        self._scale = None
+        fields = p.result.available_fields()
+        self.field_combo.blockSignals(True)
+        current = self.field_combo.currentText()
+        self.field_combo.clear()
+        self.field_combo.addItems(fields)
+        self.field_combo.setCurrentText(current if current in fields else "von Mises stress")
+        self.field_combo.blockSignals(False)
+        self.showing_results = True
+        self.refresh()
+        self.statusBar().showMessage(("Converged" if study.converged else "Not converged") +
+                                     f" after {len(study.steps)} meshes", 15000)
+        ConvergenceResultsDialog(study, self).exec()
+
+    def show_convergence(self) -> None:
+        if self.project.convergence is not None:
+            ConvergenceResultsDialog(self.project.convergence, self).exec()
+
+    def _show_results(self) -> None:
+        p = self.project
+        if not self.showing_results or not p.result_is_current or not self.field_combo.currentText():
+            return
+        r = p.result
+        if self._scale is None:
+            umax = float(r.displacement_magnitude.max())
+            self._scale = auto_scale(umax, p.size)
+            self.scale_spin.blockSignals(True)
+            self.scale_spin.setValue(self._scale)
+            self.scale_spin.blockSignals(False)
+        self.scale_spin.setEnabled(self.deformed.isChecked())
+        self.viewer.show_result(r, self.field_combo.currentText(), deformed=self.deformed.isChecked(),
+                                scale=self._scale, edges=self.edges_box.isChecked())
+
+    def _scale_changed(self, value: float) -> None:
+        self._scale = value
+        self._show_results()
+
+    def show_model_view(self) -> None:
+        if self.showing_results:
+            self.showing_results = False
+            self.refresh(redraw=True)
+
+    def _toggle_view(self) -> None:
+        if self.showing_results:
+            self.show_model_view()
+        elif self.project.result_is_current:
+            self.showing_results = True
+            self.refresh()
+
+    def show_report(self) -> None:
+        r = self.project.result
+        if r is None:
+            return
+        try:
+            with self._busy("Running checks..."):
+                text = r.summary()
+        except Exception as exc:
+            self._error("Report", exc)
+            return
+        ReportDialog("Solver report", text, self).exec()
 
     # ------------------------------------------------------------------ tree interaction
     def _tree_item(self, it):
@@ -521,6 +785,17 @@ class MainWindow(QtWidgets.QMainWindow):
             self.mesh()
         elif kind == "settings":
             self.model_settings()
+        elif kind == "results":
+            if obj and self.project.result_is_current:
+                self.showing_results = True
+                self.field_combo.setCurrentText(obj)
+                self.refresh()
+            else:
+                self.solve()
+        elif kind == "report":
+            self.show_report()
+        elif kind == "convergence":
+            self.show_convergence()
 
     def _tree_menu(self, pos) -> None:
         data = self._tree_item(self.tree.itemAt(pos))
@@ -533,6 +808,7 @@ class MainWindow(QtWidgets.QMainWindow):
             menu.addAction(self.act_load)
             menu.addAction(self.act_mat)
             menu.addAction(self.act_mesh)
+            menu.addAction(self.act_solve)
         menu.exec(self.tree.viewport().mapToGlobal(pos))
 
     def eventFilter(self, obj, event) -> bool:

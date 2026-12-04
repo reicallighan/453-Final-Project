@@ -21,6 +21,50 @@ COLOR_MESH_EDGE = "#6b7078"
 BACKGROUND = "#f4f5f7"
 
 
+# ---------------------------------------------------------------------------
+# result colour maps (from the project's chart palette): one hue light->dark for
+# magnitudes, blue <-> grey <-> red for signed values; never a rainbow.
+# ---------------------------------------------------------------------------
+_BLUE_RAMP = ["#e8f1fc", "#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0f4a96", "#0e3d7e"]
+_RED_RAMP = ["#fdeeee", "#f9cfcf", "#f4a5a5", "#ef7777", "#ec4647", "#cf3233", "#a82425", "#7e1a1b"]
+_DIVERGING = ["#0e3d7e", "#1b64be", "#519ced", "#9dc8f7", "#efefef", "#f4a5a5", "#ef7777", "#cf3233", "#7e1a1b"]
+
+
+def _cmap(colors, name):
+    from matplotlib.colors import LinearSegmentedColormap
+
+    return LinearSegmentedColormap.from_list(name, colors)
+
+
+def result_style(field: str, values: np.ndarray):
+    """(colormap, color limits) for a result field."""
+    finite = values[np.isfinite(values)]
+    if field == "Factor of safety":
+        hi = float(min(finite.max(), max(3.0, 2 * finite.min()))) if finite.size else 3.0
+        return _cmap(_RED_RAMP[::-1], "fos"), (0.0, max(hi, 1e-9))   # dark red = low safety
+    lo, hi = (float(finite.min()), float(finite.max())) if finite.size else (0.0, 1.0)
+    if lo < 0 < hi or field.startswith(("Stress", "Strain", "Displacement ", "Max principal", "Min principal")):
+        m = max(abs(lo), abs(hi)) or 1.0
+        return _cmap(_DIVERGING, "diverging"), (-m, m)
+    return _cmap(_BLUE_RAMP, "sequential"), (min(lo, 0.0), hi if hi > 0 else 1.0)
+
+
+def _surface_cells(block) -> np.ndarray:
+    """Flat triangles/quads (VTK cell array) for drawing a 2D element block."""
+    c = block.connectivity
+    name = block.name
+    if name == "tri6":     # 4 sub-triangles through the mid-side nodes
+        sub = [[0, 3, 5], [3, 1, 4], [5, 4, 2], [3, 4, 5]]
+    elif name == "quad9":  # 4 sub-quads through mid-side and centre nodes
+        sub = [[0, 4, 8, 7], [4, 1, 5, 8], [8, 5, 2, 6], [7, 8, 6, 3]]
+    elif block.etype.family == "triangle":
+        sub = [[0, 1, 2]]
+    else:
+        sub = [[0, 1, 2, 3]]
+    parts = [np.hstack([np.full((len(c), 1), len(s)), c[:, s]]) for s in sub]
+    return np.concatenate([p.ravel() for p in parts]).astype(np.int64)
+
+
 def _spread(points: np.ndarray, k: int) -> np.ndarray:
     """Indices of ``k`` points spread evenly over the set (farthest-point sampling)."""
     chosen = [0]
@@ -30,6 +74,17 @@ def _spread(points: np.ndarray, k: int) -> np.ndarray:
         chosen.append(i)
         dist = np.minimum(dist, np.linalg.norm(points - points[i], axis=1))
     return np.asarray(chosen)
+
+
+def auto_scale(umax: float, size: float) -> float:
+    """Deformation scale so the largest displacement shows as ~8% of the model size."""
+    if umax <= 0:
+        return 1.0
+    s = 0.08 * size / umax
+    if s <= 1.0:
+        return 1.0
+    mag = 10 ** np.floor(np.log10(s))
+    return float(np.floor(s / mag) * mag)     # round down to 1 significant digit
 
 
 class ModelViewer(QtWidgets.QWidget):
@@ -86,6 +141,7 @@ class ModelViewer(QtWidgets.QWidget):
         self._overlay_actors.clear()
         self._select_actors.clear()
         self._highlight_actors.clear()
+        self._clear_result_decorations()
         self.plotter.remove_actor("hint")
         if not project.has_model:
             self._show_empty()
@@ -125,6 +181,15 @@ class ModelViewer(QtWidgets.QWidget):
         if reset_camera:
             self.reset_view()
         self.plotter.render()
+
+    def _clear_result_decorations(self) -> None:
+        for name in ("deform", "hint"):
+            self.plotter.remove_actor(name)
+        try:
+            for title in list(self.plotter.scalar_bars.keys()):
+                self.plotter.remove_scalar_bar(title)
+        except Exception:
+            pass
 
     def reset_view(self) -> None:
         if self.project is not None and self.project.model_dim == 2:
@@ -313,6 +378,59 @@ class ModelViewer(QtWidgets.QWidget):
         actors.append(self.plotter.add_mesh(pv.merge(arrows), color=COLOR_LOAD, pickable=False,
                                             reset_camera=False))
         return actors
+
+    # ------------------------------------------------------------------ results
+    def show_result(self, result, field: str, *, deformed: bool = True, scale: float | None = None,
+                    edges: bool = True, reset_camera: bool = False) -> float:
+        """Colour the mesh by a result field (optionally on the deformed shape).
+
+        Returns the deformation scale factor used.
+        """
+        mesh = result.mesh
+        self.plotter.clear_actors()
+        self.plotter.remove_legend()
+        self._clear_result_decorations()
+        self._actors.clear()
+        self._datasets.clear()
+        self._overlay_actors, self._select_actors, self._highlight_actors = [], [], []
+        blocks = mesh.domain_blocks() if mesh.dim == 2 else mesh.blocks_of_dim(2)
+        if not blocks:     # 3D mesh without stored surface elements: nothing to draw
+            return 1.0
+        cells = np.concatenate([_surface_cells(b) for b in blocks])
+        U = np.zeros((mesh.n_nodes, 3))
+        U[:, : result.ndim] = result.displacement
+        umax = float(np.linalg.norm(U, axis=1).max())
+        if scale is None:
+            scale = auto_scale(umax, self.project.size if self.project else 1.0)
+        pts = mesh.nodes + (scale * U if deformed else 0.0)
+        surf = pv.PolyData(pts, faces=cells)
+        values = np.asarray(result.field(field), dtype=float)
+        unit = result.field_unit(field)
+        cmap, clim = result_style(field, values)
+        surf.point_data["value"] = values
+        title = f"{field}" + (f" ({unit})" if unit else "")
+        self.plotter.add_mesh(surf, scalars="value", cmap=cmap, clim=clim, show_edges=edges,
+                              edge_color="#5a5f66", line_width=0.4, name="result",
+                              nan_color="#bbbbbb", interpolate_before_map=True,
+                              # flat 2D: no shading, so colours match the scale bar exactly
+                              lighting=mesh.dim == 3, ambient=0.35 if mesh.dim == 3 else 0.0,
+                              scalar_bar_args=dict(title=title, color="#30343b", vertical=True,
+                                                   position_x=0.86, position_y=0.12, height=0.7, width=0.05,
+                                                   fmt="%.3g", n_labels=6, title_font_size=12,
+                                                   label_font_size=11))
+        if deformed and scale > 0 and umax > 0:
+            outline = pv.PolyData(mesh.nodes.copy(), faces=cells).extract_feature_edges(
+                boundary_edges=True, feature_edges=mesh.dim == 3, manifold_edges=False,
+                non_manifold_edges=False, feature_angle=30)
+            self.plotter.add_mesh(outline, color="#9aa0a8", line_width=1.0, name="undeformed",
+                                  reset_camera=False)
+        label = (f"Deformation x{scale:.3g}" if deformed else "Undeformed shape") + \
+                f"   |   max |u| = {umax:.4g} mm"
+        self.plotter.add_text(label, position="lower_right", font_size=9, color="#30343b", name="deform")
+        if reset_camera:
+            self.reset_view()
+        self.plotter.render()
+        return scale
 
     def screenshot(self, path: str) -> None:
         self.plotter.screenshot(path)

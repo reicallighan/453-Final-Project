@@ -71,14 +71,52 @@ def test_plate_workflow_to_load_case(project):
     np.testing.assert_allclose(forces["fea_load_0"].resultant, [1000, 0], atol=1e-9)
     np.testing.assert_allclose(forces["fea_load_1"].resultant, [0, 0], atol=1e-9)
     assert lc.constrained_dofs()[0].size == 2 * mesh.group_nodes("fea_fixture_0").size
+    issues = project.issues()
+    assert all(level == "ok" for level, _ in issues[:-1])
+    assert "Not solved" in issues[-1][1]
+    result = project.solve()
+    assert project.result_is_current
+    assert result.plane == "stress" and result.load_case.thickness == 5
+    np.testing.assert_allclose(result.reactions.sum(axis=0), [-1000, 0], atol=1e-8)
     assert all(level == "ok" for level, _ in project.issues())
+    project.add_load("force", 1, right, 10, (0, 1, 0))          # any change makes the result stale
+    assert not project.result_is_current
+    assert "solve again" in project.issues()[-1][1]
+
+
+def test_solve_requirements_and_gravity(project):
+    project.new_shape("box", length=100, width=10, height=10)
+    with pytest.raises(ValueError, match="material"):
+        project.solve()
+    project.set_material(get_material("A36"))
+    with pytest.raises(ValueError, match="mesh"):
+        project.solve()
+    project.generate_mesh(MeshSettings(size=4))
+    with pytest.raises(ValueError, match="fixture"):
+        project.solve()
+    left = [e.tag for e in project.entities(2) if abs(e.centroid[0]) < 1e-5]
+    project.add_fixture(2, left)
+    with pytest.raises(ValueError, match="load"):
+        project.solve()
+    project.set_gravity(True)                                     # self-weight only, -z
+    r = project.solve()
+    weight = 7850 * 9.80665e-9 * 100 * 10 * 10
+    np.testing.assert_allclose(r.reactions.sum(axis=0), [0, 0, weight], rtol=1e-9, atol=1e-9)
+    assert r.displacement[:, 2].min() < 0
+    project.set_gravity(True, direction=(1, 0, 0))
+    r = project.solve()
+    assert r.reactions.sum(axis=0)[0] == pytest.approx(-weight)
+    custom = __import__("fea").Material("no density", E=1e5, nu=0.3, yield_strength=100)
+    project.set_material(custom)
+    with pytest.raises(ValueError, match="density"):
+        project.solve()
 
 
 def test_quads_and_rebuild_after_editing(project):
     project.new_shape("rectangle", width=100, height=20)
     project.add_fixture(1, edges_at(project, x=0), components="x")
     mesh = project.generate_mesh(MeshSettings(size=5, quads=True))
-    assert "quad4" in mesh.element_types
+    assert "quad9" in mesh.element_types            # quadratic by default
     lc = project.build_load_case()
     assert lc.constrained_dofs()[0].size == mesh.group_nodes("fea_fixture_0").size   # x only
     # editing fixtures/loads after meshing does not need a re-mesh
@@ -195,7 +233,7 @@ def test_open_stl(project, tmp_path):
     faces = project.entities(2)
     assert len(faces) >= 6
     project.add_fixture(2, [faces[0].tag])
-    mesh = project.generate_mesh(MeshSettings(size=2.5))
+    mesh = project.generate_mesh(MeshSettings(size=2.5, order=1))
     assert "tet4" in mesh.element_types
     vol = sum(abs(v) for v in mesh.signed_measures("tet4"))
     assert vol == pytest.approx(1000, rel=1e-6)
@@ -243,3 +281,63 @@ def test_sldprt_with_solidworks(project, tmp_path):
     assert len(project.entities(2)) > 0
     project.add_fixture(2, [project.entities(2)[0].tag])
     assert project.generate_mesh().n_elements > 0
+
+
+
+def test_quadratic_by_default_and_thickness_based_size(project):
+    project.new_shape("box", length=1000, width=40, height=20)
+    assert project.mesh_settings.order == 2
+    t = project.characteristic_thickness()
+    assert t == pytest.approx(2 * 1000 * 40 * 20 / (2 * (1000 * 40 + 1000 * 20 + 40 * 20)), rel=1e-6)
+    assert project.default_mesh_size() == pytest.approx(t / 2, rel=0.05)      # ~2 elements through
+    project.new_shape("rectangle", width=100, height=20)
+    assert project.characteristic_thickness() == pytest.approx(2 * 100 * 20 / 240, rel=1e-6)
+    assert project.default_mesh_size() <= project.size / 20
+
+
+def test_auto_mesh_matches_beam_theory(project):
+    L, W, H, P = 200.0, 20.0, 10.0, 100.0
+    project.new_shape("box", length=L, width=W, height=H)
+    project.add_fixture(2, [e.tag for e in project.entities(2) if abs(e.centroid[0]) < 1e-5])
+    tip = [e.tag for e in project.entities(2) if abs(e.centroid[0] - L) < 1e-5]
+    project.add_load("force", 2, tip, P, (0, 0, -1))
+    project.set_material(get_material("1018"))
+    mesh = project.generate_mesh()                       # all defaults
+    r = project.solve()
+    E, nu = 205e3, 0.29
+    I, G = W * H ** 3 / 12, E / (2 * (1 + nu))
+    exact = P * L ** 3 / (3 * E * I) + P * L / (5 / 6 * G * W * H)
+    defl = -r.displacement[np.abs(mesh.nodes[:, 0] - L) < 1e-6, 2].mean()
+    assert defl == pytest.approx(exact, rel=0.03)
+    assert not [m for lvl, m in project.issues() if lvl == "warning"]
+
+
+def test_linear_and_coarse_mesh_warnings(project):
+    project.new_shape("box", length=1000, width=40, height=20)
+    project.generate_mesh(MeshSettings(order=1))
+    assert project.has_linear_elements()
+    assert any("Linear elements" in m for _, m in project.issues())
+    project.generate_mesh(MeshSettings(size=40))
+    assert not project.has_linear_elements()
+    assert any("coarse" in m for _, m in project.issues())
+
+
+def test_force_total_vs_per_item(project):
+    project.new_shape("box", length=100, width=10, height=10)
+    project.add_fixture(2, [e.tag for e in project.entities(2) if abs(e.centroid[0]) < 1e-5])
+    project.set_material(get_material("1018"))
+    corners = [e.tag for e in project.entities(0) if abs(e.centroid[0] - 100) < 1e-5]
+    faces = [e.tag for e in project.entities(2) if abs(e.centroid[0] - 100) < 1e-5 or abs(e.centroid[2] - 10) < 1e-5]
+    assert len(corners) == 4 and len(faces) == 2
+    project.generate_mesh(MeshSettings(size=4))
+    for dim, tags in ((0, corners), (2, faces)):
+        for dist, total in (("total", 100.0), ("per_item", 100.0 * len(tags))):
+            project.loads.clear()
+            load = project.add_load("force", dim, tags, 100, (0, 0, -1), distribution=dist)
+            assert load.total_magnitude == pytest.approx(total)
+            r = project.solve()
+            assert r.reactions.sum(axis=0)[2] == pytest.approx(total, rel=1e-9)
+    assert "per item (total 200 N)" in load.describe()
+    assert project.make_load("pressure", 2, faces, 1.0, distribution="per_item").distribution == "total"
+    with pytest.raises(ValueError, match="distribution"):
+        project.make_load("force", 2, faces, 1.0, (0, 0, 1), distribution="each")

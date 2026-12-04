@@ -251,9 +251,18 @@ class LoadDialog(_ItemDialog):
         self.custom_widget = QtWidgets.QWidget()
         self.custom_widget.setLayout(custom_row)
         custom_row.setContentsMargins(0, 0, 0, 0)
+        self.distribution = QtWidgets.QComboBox()
+        self.distribution.addItem("Total (shared by the selection)", "total")
+        self.distribution.addItem("Per item (each selected item gets this force)", "per_item")
+        self.distribution.setToolTip("Same as SolidWorks: 'Total' splits the force over everything "
+                                     "selected; 'Per item' applies the full force to each selected "
+                                     "point, edge or face.")
+        if load is not None and load.distribution == "per_item":
+            self.distribution.setCurrentIndex(1)
         self.form.addRow("Name", self.name)
         self.form.addRow("Type", self.kind)
         self.form.addRow("Magnitude", self.magnitude)
+        self.form.addRow("Force is", self.distribution)
         self.form.addRow("Direction", self.direction)
         self.form.addRow("", self.custom_widget)
         self.picker = EntityPicker(project, project.allowed_dims("force"))
@@ -290,12 +299,13 @@ class LoadDialog(_ItemDialog):
         kind = self.kind.currentData()
         pressure = kind == "pressure"
         self.form.setRowVisible(self.direction, not pressure)
+        self.form.setRowVisible(self.distribution, kind == "force")
         self._update_custom_row()
         self.magnitude.setSuffix(" N" if kind == "force" else " MPa")
         boundary = DIM_NAMES[self.project.model_dim - 1].lower() + "s"
         texts = {
-            "force": f"Total force. On {boundary} it is spread uniformly over the selection; on points "
-                     "it is split equally between them.",
+            "force": f"Force in N. 'Total': spread uniformly over the selected {boundary} or split "
+                     "equally between points. 'Per item': every selected item gets the full force.",
             "pressure": f"Pressure on {boundary}, acting normal to the surface. Positive pushes into "
                         "the part, negative pulls (suction).",
             "traction": f"Force per unit area on {boundary}, in the chosen direction"
@@ -322,7 +332,8 @@ class LoadDialog(_ItemDialog):
             vec = tuple(s.value() for s in self.custom)
         name = self.name.text().strip() or (self.old.name if self.old else None)
         return self.project.make_load(kind, checked[0], checked[1], self.magnitude.value(),
-                                      None if kind == "pressure" else vec, name), self.old
+                                      None if kind == "pressure" else vec, name,
+                                      self.distribution.currentData()), self.old
 
 
 # ---------------------------------------------------------------------------
@@ -344,12 +355,18 @@ class CustomMaterialDialog(QtWidgets.QDialog):
         self.G.setEnabled(False)
         self.use_g.toggled.connect(self.G.setEnabled)
         self.desc = QtWidgets.QLineEdit()
+        self.use_rho = QtWidgets.QCheckBox("Enter density (needed for gravity)")
+        self.rho = _spin(7850, minimum=1e-6, decimals=1, suffix=" kg/m³")
+        self.rho.setEnabled(False)
+        self.use_rho.toggled.connect(self.rho.setEnabled)
         form.addRow("Name", self.name)
         form.addRow("Elastic modulus E", self.E)
         form.addRow("Poisson's ratio ν", self.nu)
         form.addRow("Yield strength", self.sy)
         form.addRow(self.use_g)
         form.addRow("Shear modulus G", self.G)
+        form.addRow(self.use_rho)
+        form.addRow("Density ρ", self.rho)
         form.addRow("Notes", self.desc)
         self.error = QtWidgets.QLabel()
         self.error.setStyleSheet("color: #c0392b;")
@@ -368,7 +385,8 @@ class CustomMaterialDialog(QtWidgets.QDialog):
                 self.material = Material(self.name.text().strip(), E=self.E.value(), nu=self.nu.value(),
                                          yield_strength=self.sy.value(),
                                          G=self.G.value() if self.use_g.isChecked() else None,
-                                         description=self.desc.text().strip() or "custom")
+                                         description=self.desc.text().strip() or "custom",
+                                         density=self.rho.value() if self.use_rho.isChecked() else None)
         except ValueError as exc:
             self.error.setText(str(exc))
             return
@@ -382,7 +400,7 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
 
     assigned = QtCore.Signal(object)
 
-    COLUMNS = ["Material", "E", "ν", "G", "Yield strength", "Condition"]
+    COLUMNS = ["Material", "E", "ν", "G", "Yield strength", "Density", "Condition"]
 
     def __init__(self, project: Project, parent=None) -> None:
         super().__init__(parent)
@@ -407,7 +425,7 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
         self.table.setAlternatingRowColors(True)
         self.table.doubleClicked.connect(self._assign)
         layout.addWidget(self.table, 1)
-        layout.addWidget(_help("Typical room-temperature values (MatWeb / ASM). G = E / (2(1+ν)). "
+        layout.addWidget(_help("Typical room-temperature values (MatWeb / ASM). G = E / (2(1+ν)); density is used for gravity. "
                                "Units of the solver: mm, N, MPa. Double-click a row to assign it."))
         buttons = QtWidgets.QHBoxLayout()
         self.new_btn = QtWidgets.QPushButton("New custom material...")
@@ -434,13 +452,15 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
         mats = self.materials()
         self.table.setRowCount(len(mats))
         self.table.setHorizontalHeaderLabels(
-            [c if c in ("Material", "ν", "Condition") else f"{c} ({unit})" for c in self.COLUMNS])
+            [c if c in ("Material", "ν", "Condition") else ("Density (kg/m³)" if c == "Density" else f"{c} ({unit})")
+             for c in self.COLUMNS])
         for r, m in enumerate(mats):
             v = m.in_units(unit)
-            cells = [m.name, _fmt(v["E"]), f"{m.nu:g}", _fmt(v["G"]), _fmt(v["yield_strength"]), m.description]
+            cells = [m.name, _fmt(v["E"]), f"{m.nu:g}", _fmt(v["G"]), _fmt(v["yield_strength"]),
+                     f"{m.density:,.0f}" if m.density else "-", m.description]
             for c, text in enumerate(cells):
                 item = QtWidgets.QTableWidgetItem(text)
-                if 1 <= c <= 4:
+                if 1 <= c <= 5:
                     item.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
                 if m is self.project.material:
                     font = item.font()
@@ -490,14 +510,17 @@ class MeshDialog(QtWidgets.QDialog):
         self.setWindowTitle("Mesh")
         s = project.mesh_settings
         form = QtWidgets.QFormLayout(self)
+        t = project.characteristic_thickness()
         self.auto = QtWidgets.QCheckBox(f"Automatic ({project.default_mesh_size():g} mm)")
+        self.auto.setToolTip(f"Half the part's typical section thickness (~{t:.3g} mm), so there are "
+                             "about 2 elements through the thinnest sections.")
         self.auto.setChecked(s.size is None)
         self.size = _spin(s.size or project.default_mesh_size(), minimum=1e-6, decimals=4, suffix=" mm")
         self.size.setEnabled(s.size is not None)
         self.auto.toggled.connect(lambda on: self.size.setEnabled(not on))
         self.order = QtWidgets.QComboBox()
-        self.order.addItem("Linear (tri3 / quad4 / tet4)", 1)
-        self.order.addItem("Quadratic (tri6 / quad9 / tet10)", 2)
+        self.order.addItem("Linear (tri3 / quad4 / tet4) - fast, too stiff in bending", 1)
+        self.order.addItem("Quadratic (tri6 / quad9 / tet10) - recommended", 2)
         self.order.setCurrentIndex(s.order - 1)
         self.shape = QtWidgets.QComboBox()
         self.shape.addItem("Triangles", False)
@@ -508,6 +531,8 @@ class MeshDialog(QtWidgets.QDialog):
         form.addRow("Max element size", self.size)
         form.addRow("Element order", self.order)
         form.addRow("2D element shape", self.shape)
+        form.addRow(_help(f"Typical section thickness ≈ {t:.3g} mm. Use quadratic elements and about "
+                          "2 or more elements through the thickness for accurate bending."))
         if project.is_mesh_only:
             form.addRow(_help("This model was opened from a .msh file: its mesh is used as it is "
                               "(only the order can be raised)."))
@@ -577,3 +602,216 @@ class ModelSettingsDialog(QtWidgets.QDialog):
 
     def values(self) -> tuple[float, str]:
         return self.thickness.value(), self.plane.currentData()
+
+
+class SolveDialog(QtWidgets.QDialog):
+    """Options for the static solve: gravity (rho g body force)."""
+
+    DIRECTIONS = [("-Y", (0, -1, 0)), ("+Y", (0, 1, 0)), ("-X", (-1, 0, 0)), ("+X", (1, 0, 0)),
+                  ("-Z", (0, 0, -1)), ("+Z", (0, 0, 1))]
+
+    def __init__(self, project: Project, parent=None) -> None:
+        super().__init__(parent)
+        self.project = project
+        self.setWindowTitle("Solve")
+        form = QtWidgets.QFormLayout(self)
+        m = project.material
+        lines = [f"<b>{project.name}</b> ({project.model_dim}D"
+                 + (f", plane {project.plane}, thickness {project.thickness:g} mm" if project.model_dim == 2 else "")
+                 + ")",
+                 f"Material: {m.name if m else '<i>none</i>'}",
+                 f"{len(project.fixtures)} fixture(s), {len(project.loads)} load(s)",
+                 f"Mesh: {project.mesh.n_elements} elements, {project.mesh.n_nodes} nodes"
+                 if project.mesh is not None else "Mesh: <i>none</i>"]
+        info = QtWidgets.QLabel("<br>".join(lines))
+        form.addRow(info)
+        self.gravity = QtWidgets.QCheckBox("Include gravity (self-weight, ρ·g)")
+        self.gravity.setChecked(project.gravity_on)
+        density = m.density if m else None
+        self.gravity.setEnabled(density is not None)
+        if density is None and m is not None:
+            self.gravity.setToolTip(f"{m.name} has no density")
+        self.direction = QtWidgets.QComboBox()
+        current = project.gravity_direction or ((0, -1, 0) if project.ndim == 2 else (0, 0, -1))
+        for label, vec in self.DIRECTIONS:
+            if project.ndim == 2 and vec[2] != 0:
+                continue
+            self.direction.addItem(label, vec)
+            if all(abs(a - b) < 1e-9 for a, b in zip(vec, current)):
+                self.direction.setCurrentIndex(self.direction.count() - 1)
+        self.g = _spin(project.gravity_magnitude, minimum=1e-6, decimals=5, suffix=" m/s²")
+        form.addRow(self.gravity)
+        form.addRow("Gravity direction", self.direction)
+        form.addRow("g", self.g)
+        for w in (self.direction, self.g):
+            w.setEnabled(self.gravity.isChecked())
+            self.gravity.toggled.connect(w.setEnabled)
+        form.addRow(_help("Static linear-elastic solve: equilibrium (weak form, element by element), "
+                          "strain-displacement, Hooke's law; then equilibrium and compatibility "
+                          "checks. Thermal strain uses ΔT = 0."))
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Cancel)
+        self.solve_btn = buttons.addButton("Solve", QtWidgets.QDialogButtonBox.AcceptRole)
+        self.solve_btn.setDefault(True)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def apply(self) -> None:
+        self.project.set_gravity(self.gravity.isChecked(), self.direction.currentData(), self.g.value())
+
+
+class ReportDialog(QtWidgets.QDialog):
+    """Read-only text (the solver report)."""
+
+    def __init__(self, title: str, text: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        layout = QtWidgets.QVBoxLayout(self)
+        view = QtWidgets.QPlainTextEdit(text)
+        view.setReadOnly(True)
+        font = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont)
+        view.setFont(font)
+        layout.addWidget(view)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        copy = buttons.addButton("Copy", QtWidgets.QDialogButtonBox.ActionRole)
+        copy.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(text))
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.resize(820, 420)
+
+
+class ConvergenceDialog(QtWidgets.QDialog):
+    """Settings for the automatic mesh convergence study."""
+
+    def __init__(self, project: Project, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Mesh convergence")
+        form = QtWidgets.QFormLayout(self)
+        form.addRow(_help("Solves the model on finer and finer meshes until the results stop changing. "
+                          "Adaptive refinement makes elements smaller only where the estimated error is "
+                          "high (like SolidWorks' h-adaptive); uniform refinement shrinks every element."))
+        self.method = QtWidgets.QComboBox()
+        self.method.addItem("Adaptive (refine where the error is high)", True)
+        self.method.addItem("Uniform (refine everywhere)", False)
+        self.tol = _spin(2.0, minimum=0.01, maximum=50, decimals=2, suffix=" %")
+        self.target = _spin(5.0, minimum=0.1, maximum=50, decimals=1, suffix=" %")
+        self.iters = QtWidgets.QSpinBox()
+        self.iters.setRange(2, 15)
+        self.iters.setValue(6)
+        self.max_el = QtWidgets.QSpinBox()
+        self.max_el.setRange(1000, 2_000_000)
+        self.max_el.setSingleStep(10_000)
+        self.max_el.setValue(60_000 if project.model_dim == 3 else 40_000)
+        self.c_disp = QtWidgets.QCheckBox("Max displacement")
+        self.c_energy = QtWidgets.QCheckBox("Strain energy")
+        self.c_stress = QtWidgets.QCheckBox("Max von Mises stress")
+        for c in (self.c_disp, self.c_energy, self.c_stress):
+            c.setChecked(True)
+        crit = QtWidgets.QVBoxLayout()
+        for c in (self.c_disp, self.c_energy, self.c_stress):
+            crit.addWidget(c)
+        form.addRow("Refinement", self.method)
+        form.addRow("Converged when changes <", self.tol)
+        form.addRow("Converge on", crit)
+        form.addRow("Target error (adaptive)", self.target)
+        form.addRow("Max iterations", self.iters)
+        form.addRow("Max elements", self.max_el)
+        form.addRow(_help("Peak stresses at sharp inside corners, point loads and fixed edges never "
+                          "converge (stress singularities); the study detects this and judges convergence "
+                          "on displacement and energy instead."))
+        self.error = QtWidgets.QLabel()
+        self.error.setStyleSheet("color: #c0392b;")
+        form.addRow(self.error)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Cancel)
+        run = buttons.addButton("Run", QtWidgets.QDialogButtonBox.AcceptRole)
+        run.setDefault(True)
+        buttons.accepted.connect(self._ok)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def _ok(self) -> None:
+        if not self.criteria():
+            self.error.setText("choose at least one quantity to converge on")
+            return
+        self.accept()
+
+    def criteria(self) -> tuple[str, ...]:
+        return tuple(name for name, box in (("displacement", self.c_disp), ("energy", self.c_energy),
+                                            ("stress", self.c_stress)) if box.isChecked())
+
+    def options(self) -> dict:
+        return dict(adaptive=bool(self.method.currentData()), tolerance=self.tol.value() / 100,
+                    target_error=self.target.value() / 100, max_iterations=self.iters.value(),
+                    max_elements=self.max_el.value(), criteria=self.criteria())
+
+
+class ConvergenceResultsDialog(QtWidgets.QDialog):
+    """Table and small-multiple charts of a convergence study."""
+
+    def __init__(self, study, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Mesh convergence results")
+        layout = QtWidgets.QVBoxLayout(self)
+        status = QtWidgets.QLabel(("<b style='color:#0aac23'>Converged</b>: " if study.converged
+                                   else "<b style='color:#dc3c3d'>Not converged</b>: ") + study.reason)
+        status.setWordWrap(True)
+        layout.addWidget(status)
+        cols = ["Iteration", "Elements", "Unknowns", "Max |u| (mm)", "Δ", "Strain energy (N·mm)", "Δ",
+                "Max von Mises (MPa)", "Δ", "Est. error (%)", "Time (s)"]
+        table = QtWidgets.QTableWidget(len(study.steps), len(cols))
+        table.setHorizontalHeaderLabels(cols)
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+
+        def pct(x):
+            return "" if x is None else f"{100 * x:.2f} %"
+        for r, s in enumerate(study.steps):
+            cells = [str(s.iteration), f"{s.n_elements:,}", f"{s.dofs:,}", f"{s.max_displacement:.6g}",
+                     pct(s.change_displacement), f"{s.strain_energy:.6g}", pct(s.change_energy),
+                     f"{s.max_von_mises:.5g}", pct(s.change_von_mises), f"{s.error_percent:.2f}", f"{s.seconds:.1f}"]
+            for c, text in enumerate(cells):
+                item = QtWidgets.QTableWidgetItem(text)
+                item.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+                table.setItem(r, c, item)
+        table.resizeColumnsToContents()
+        table.setMaximumHeight(table.verticalHeader().length() + table.horizontalHeader().height() + 6)
+        layout.addWidget(table)
+        try:
+            layout.addWidget(self._charts(study), 1)
+        except Exception as exc:  # matplotlib missing: the table is still there
+            layout.addWidget(QtWidgets.QLabel(f"(charts unavailable: {exc})"))
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        copy = buttons.addButton("Copy table", QtWidgets.QDialogButtonBox.ActionRole)
+        copy.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(study.table()))
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.resize(1050, 780)
+
+    @staticmethod
+    def _charts(study):
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+        from matplotlib.figure import Figure
+
+        ink, muted, grid, series = "#30343b", "#6b7078", "#e3e6ea", "#257de0"
+        x = [s.dofs for s in study.steps]
+        panels = [("Max displacement (mm)", [s.max_displacement for s in study.steps]),
+                  ("Strain energy (N·mm)", [s.strain_energy for s in study.steps]),
+                  ("Max von Mises stress (MPa)", [s.max_von_mises for s in study.steps]),
+                  ("Estimated error (%)", [s.error_percent for s in study.steps])]
+        fig = Figure(figsize=(10, 5.6), dpi=100, facecolor="white", layout="constrained")
+        axes = fig.subplots(2, 2)
+        for ax, (title, y) in zip(axes.ravel(), panels):
+            ax.plot(x, y, color=series, linewidth=2, marker="o", markersize=7,
+                    markeredgecolor="white", markeredgewidth=1.5)
+            ax.set_title(title, fontsize=10, color=ink, loc="left")
+            ax.set_xlabel("unknowns (degrees of freedom)", fontsize=8.5, color=muted)
+            ax.tick_params(colors=muted, labelsize=8.5)
+            ax.grid(True, color=grid, linewidth=0.8)
+            for side in ("top", "right"):
+                ax.spines[side].set_visible(False)
+            for side in ("left", "bottom"):
+                ax.spines[side].set_color(grid)
+            ax.annotate(f"{y[-1]:.4g}", (x[-1], y[-1]), textcoords="offset points", xytext=(6, 6),
+                        fontsize=8.5, color=ink)
+            ax.margins(x=0.12, y=0.18)
+        return FigureCanvasQTAgg(fig)

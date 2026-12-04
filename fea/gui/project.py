@@ -25,6 +25,7 @@ from ..boundary_conditions import LoadCase
 from ..materials import Material
 from ..mesh.gmsh_io import from_gmsh_model
 from ..mesh.mesh import Mesh
+from ..solver import StaticResult, solve_static
 
 __all__ = [
     "Project",
@@ -109,8 +110,10 @@ class Fixture:
 class Load:
     """A load on geometric entities.
 
-    kind "force": total force (N) along ``direction``; spread uniformly over edges/faces,
-    split equally between several points.
+    kind "force": force (N) along ``direction``. ``distribution="total"``: the magnitude is the
+    total, spread uniformly over the selected edges/faces or split equally between points.
+    ``distribution="per_item"`` (SolidWorks' "Per item"): every selected entity gets the full
+    magnitude, so the total is magnitude x number of entities.
     kind "pressure": MPa normal to the surface, positive pushes into the body.
     kind "traction": MPa (force per area) along ``direction``.
     """
@@ -121,6 +124,16 @@ class Load:
     tags: tuple[int, ...]
     magnitude: float
     direction: tuple[float, float, float] | None = None
+    distribution: str = "total"      # forces only: "total" or "per_item"
+
+    @property
+    def per_item(self) -> bool:
+        return self.kind == "force" and self.distribution == "per_item"
+
+    @property
+    def total_magnitude(self) -> float:
+        """Total force (N) of a force load (magnitude x items for "per item")."""
+        return self.magnitude * (len(self.tags) if self.per_item else 1)
 
     def vector(self, ndim: int = 3) -> np.ndarray:
         """Load vector (magnitude times unit direction), first ``ndim`` components."""
@@ -137,13 +150,16 @@ class Load:
         where = _entities_text(self.dim, self.tags)
         if self.kind == "pressure":
             return f"Pressure {self.magnitude:g} MPa on {where}"
-        return f"{self.kind.capitalize()} {self.magnitude:g} {self.unit} {_direction_text(self.direction)} on {where}"
+        text = f"{self.kind.capitalize()} {self.magnitude:g} {self.unit} {_direction_text(self.direction)}"
+        if self.per_item and len(self.tags) > 1:
+            text += f" per item (total {self.total_magnitude:g} N)"
+        return f"{text} on {where}"
 
 
 @dataclass(frozen=True)
 class MeshSettings:
     size: float | None = None   # max element size (mm); None = automatic
-    order: int = 1              # 1 linear, 2 quadratic
+    order: int = 2              # 1 linear, 2 quadratic (default: linear elements lock in bending)
     quads: bool = False         # 2D only: recombine into quadrilaterals
 
 
@@ -218,6 +234,14 @@ class Project:
         self._preview = False
         self._counter = {"fixture": 0, "load": 0}
         self._fea_groups: list[tuple[int, int]] = []
+        self.gravity_on = False
+        self.gravity_direction: tuple[float, float, float] | None = None   # None: -y (2D) / -z (3D)
+        self.gravity_magnitude = 9.80665                                  # m/s^2
+        self.result: StaticResult | None = None
+        self.convergence = None          # last ConvergenceStudy
+        self.mesh_note = ""              # e.g. "adaptive, 4 iterations"
+        self._version = 0               # bumped by every change; results remember the version
+        self._result_version = -1
 
     def close(self) -> None:
         """Finalize the Gmsh session (if this project started it)."""
@@ -360,8 +384,53 @@ class Project:
         lo, hi = self.bounding_box()
         return float(np.linalg.norm(hi - lo)) or 1.0
 
+    def _measures(self) -> tuple[float, float] | None:
+        """(volume, surface area) in 3D or (area, perimeter) in 2D, from the CAD kernel."""
+        gmsh = self._gmsh
+        d = self.model_dim
+        try:
+            inside = sum(gmsh.model.occ.getMass(d, t) for _, t in gmsh.model.getEntities(d))
+            if d == 3:
+                boundary = sum(gmsh.model.occ.getMass(2, t) for _, t in gmsh.model.getEntities(2))
+            else:
+                boundary = sum(gmsh.model.occ.getMass(1, t) for _, t in gmsh.model.getEntities(1))
+        except Exception:
+            return None
+        if inside > 0 and boundary > 0 and math.isfinite(inside / boundary):
+            return float(inside), float(boundary)
+        return None
+
+    def characteristic_thickness(self) -> float:
+        """Typical thickness of the part's sections (mm).
+
+        3D: 2 x volume / surface area (equals t for a thin plate, about WH/(W+H) for a bar).
+        2D: 2 x area / perimeter. Falls back to 0.6 x the smallest bounding-box extent
+        for meshes and STL files.
+        """
+        m = self._measures()
+        if m is not None:
+            return 2.0 * m[0] / m[1]
+        lo, hi = self.bounding_box()
+        ext = (hi - lo)[: self.model_dim]
+        ext = ext[ext > 1e-9 * max(1.0, float(ext.max(initial=1.0)))]
+        return 0.6 * float(ext.min()) if ext.size else self.size / 30.0
+
     def default_mesh_size(self) -> float:
-        return round(self.size / 30.0, 3 - int(math.floor(math.log10(self.size / 30.0))) - 1)
+        """Automatic element size: half the characteristic thickness (about 2 elements through
+        the thinnest section), but not so small that the mesh gets huge, and at most diag / 20."""
+        size = self.characteristic_thickness() / 2.0
+        m = self._measures()
+        if m is None:
+            lo, hi = self.bounding_box()
+            ext = np.maximum((hi - lo)[: self.model_dim], 1e-12)
+            m = (float(np.prod(ext)), 0.0)
+        if self.model_dim == 3:
+            floor = (8.0 * m[0] / 60_000) ** (1.0 / 3.0)       # ~60k tetrahedra at most (solve time)
+        else:
+            floor = (2.3 * m[0] / 100_000) ** 0.5             # ~100k triangles at most
+        size = min(max(size, floor), self.size / 20.0)
+        mag = 10.0 ** (math.floor(math.log10(size)) - 1)     # round DOWN to 2 significant digits
+        return round(math.floor(size / mag + 1e-9) * mag, 12)
 
     def entities(self, dim: int) -> list[EntityInfo]:
         """Geometric entities of dimension ``dim`` (for lists in the dialogs)."""
@@ -445,13 +514,19 @@ class Project:
         """Fix the listed displacement components on entities (all = clamped)."""
         f = self.make_fixture(dim, tags, components, name)
         self.fixtures.append(f)
+        self._changed()
         return f
 
     def make_load(self, kind: str, dim: int, tags, magnitude: float,
-                  direction=None, name: str | None = None) -> Load:
+                  direction=None, name: str | None = None, distribution: str = "total") -> Load:
         kind = kind.lower()
         if kind not in ("force", "pressure", "traction"):
             raise ValueError(f"unknown load type {kind!r}")
+        distribution = distribution.lower().replace(" ", "_").replace("-", "_")
+        if distribution not in ("total", "per_item"):
+            raise ValueError("distribution must be 'total' or 'per_item'")
+        if kind != "force":
+            distribution = "total"
         tags = self._check_entities(dim, tags, self.allowed_dims(kind), f"{kind} load")
         magnitude = float(magnitude)
         if not math.isfinite(magnitude) or magnitude == 0.0:
@@ -473,26 +548,47 @@ class Project:
             direction = tuple(float(x) for x in d / n)
             if kind == "force" and magnitude < 0:
                 magnitude, direction = -magnitude, tuple(-x for x in direction)
-        return Load(name or self._next_name("load", "Load"), kind, dim, tags, magnitude, direction)
+        return Load(name or self._next_name("load", "Load"), kind, dim, tags, magnitude, direction,
+                    distribution)
 
     def add_load(self, kind: str, dim: int, tags, magnitude: float, direction=None,
-                 name: str | None = None) -> Load:
-        """Add a force (N), pressure (MPa) or traction (MPa) load on entities."""
-        load = self.make_load(kind, dim, tags, magnitude, direction, name)
+                 name: str | None = None, distribution: str = "total") -> Load:
+        """Add a force (N), pressure (MPa) or traction (MPa) load on entities.
+
+        For forces, ``distribution`` is ``"total"`` (magnitude shared by the selection) or
+        ``"per_item"`` (each selected point/edge/face gets the full magnitude).
+        """
+        load = self.make_load(kind, dim, tags, magnitude, direction, name, distribution)
         self.loads.append(load)
+        self._changed()
         return load
 
     def replace_item(self, old, new) -> None:
         """Replace a fixture or load (after editing)."""
         items = self.fixtures if isinstance(old, Fixture) else self.loads
         items[items.index(old)] = new
+        self._changed()
 
     def remove_item(self, item) -> None:
         (self.fixtures if isinstance(item, Fixture) else self.loads).remove(item)
+        self._changed()
+
+    def add_item(self, item) -> None:
+        """Add an already-built Fixture or Load (from :meth:`make_fixture` / :meth:`make_load`)."""
+        (self.fixtures if isinstance(item, Fixture) else self.loads).append(item)
+        self._changed()
+
+    def _changed(self) -> None:
+        self._version += 1
+
+    @property
+    def result_is_current(self) -> bool:
+        return self.result is not None and self._result_version == self._version
 
     # ------------------------------------------------------------------ material / settings
     def set_material(self, material: Material | None) -> None:
         self.material = material
+        self._changed()
 
     def set_2d_settings(self, thickness: float | None = None, plane: str | None = None) -> None:
         if thickness is not None:
@@ -503,6 +599,7 @@ class Project:
             if plane not in ("stress", "strain"):
                 raise ValueError("plane must be 'stress' or 'strain'")
             self.plane = plane
+        self._changed()
 
     def set_mesh_settings(self, settings: MeshSettings) -> None:
         if settings.size is not None and not settings.size > 0:
@@ -512,6 +609,7 @@ class Project:
         if settings != self.mesh_settings:
             self.mesh_settings = settings
             self.mesh_is_current = False
+            self._changed()
 
     # ------------------------------------------------------------------ display
     def _ensure_preview(self) -> None:
@@ -626,12 +724,20 @@ class Project:
         return points, out
 
     # ------------------------------------------------------------------ meshing
-    def generate_mesh(self, settings: MeshSettings | None = None) -> Mesh:
-        """Mesh the geometry with the current (or given) settings and return the mesh."""
+    def generate_mesh(self, settings: MeshSettings | None = None, *, size_field=None,
+                      size_limits: tuple[float, float] | None = None) -> Mesh:
+        """Mesh the geometry with the current (or given) settings and return the mesh.
+
+        ``size_field``: optional list of Gmsh list-view data ``(type, count, values)`` giving
+        target element sizes over the old mesh (used by the adaptive convergence study);
+        ``size_limits`` = (min, max) element size in that case.
+        """
         if not self.has_model:
             raise ValueError("open or create a model first")
         if settings is not None:
             self.set_mesh_settings(settings)
+        if size_field is None:
+            self.mesh_note = ""
         s = self.mesh_settings
         gmsh = self._gmsh
         if self._mesh_only:
@@ -648,11 +754,27 @@ class Project:
             size = s.size or self.default_mesh_size()
             saved = {k: gmsh.option.getNumber(k) for k in
                      ("Mesh.MeshSizeMax", "Mesh.MeshSizeMin", "Mesh.RecombineAll",
-                      "Mesh.MeshSizeFromCurvature", "Mesh.Algorithm")}
+                      "Mesh.MeshSizeFromCurvature", "Mesh.Algorithm", "Mesh.MeshSizeExtendFromBoundary",
+                      "Mesh.MeshSizeFromPoints")}
+            views, field = [], None
             try:
                 gmsh.option.setNumber("Mesh.MeshSizeMax", size)
                 gmsh.option.setNumber("Mesh.MeshSizeMin", 0)
                 gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12)
+                if size_field is not None:     # adaptive: element sizes come from a background field
+                    v = gmsh.view.add("fea_target_size")
+                    for code, count, values in size_field:
+                        gmsh.view.addListData(v, code, count, values)
+                    views.append(v)
+                    field = gmsh.model.mesh.field.add("PostView")
+                    gmsh.model.mesh.field.setNumber(field, "ViewTag", v)
+                    gmsh.model.mesh.field.setAsBackgroundMesh(field)
+                    for k in ("Mesh.MeshSizeExtendFromBoundary", "Mesh.MeshSizeFromPoints",
+                              "Mesh.MeshSizeFromCurvature"):
+                        gmsh.option.setNumber(k, 0)
+                    if size_limits is not None:
+                        gmsh.option.setNumber("Mesh.MeshSizeMin", size_limits[0])
+                        gmsh.option.setNumber("Mesh.MeshSizeMax", size_limits[1])
                 if self.model_dim == 2 and s.quads:
                     gmsh.option.setNumber("Mesh.RecombineAll", 1)
                     gmsh.option.setNumber("Mesh.Algorithm", 8)   # frontal-Delaunay for quads
@@ -664,10 +786,15 @@ class Project:
             finally:
                 for k, v in saved.items():
                     gmsh.option.setNumber(k, v)
+                if field is not None:
+                    gmsh.model.mesh.field.remove(field)   # also stops it being the background field
+                for v in views:
+                    gmsh.view.remove(v)
         self._preview = False
         self._sync_groups()
         self.mesh = from_gmsh_model()
         self.mesh_is_current = True
+        self._changed()
         return self.mesh
 
     def _sync_groups(self) -> None:
@@ -689,6 +816,9 @@ class Project:
             add(f.dim, f.tags, f"{_FEA_GROUP_PREFIX}fixture_{i}")
         for i, ld in enumerate(self.loads):
             add(ld.dim, ld.tags, f"{_FEA_GROUP_PREFIX}load_{i}")
+            if ld.per_item and ld.dim > 0:          # one group per entity: each gets the full force
+                for t in ld.tags:
+                    add(ld.dim, [t], f"{_FEA_GROUP_PREFIX}load_{i}_item_{t}")
 
     def build_load_case(self) -> LoadCase:
         """Supports and loads on the current mesh, as a :class:`LoadCase`."""
@@ -707,11 +837,179 @@ class Project:
                 lc.distributed_load(group, traction=ld.vector(self.ndim))
             elif ld.dim == 0:
                 nodes = self.mesh.group_nodes(group)
+                share = 1.0 if ld.per_item else 1.0 / len(nodes)
                 for n in nodes:
-                    lc.point_load(ld.vector(self.ndim) / len(nodes), node=int(n))
+                    lc.point_load(ld.vector(self.ndim) * share, node=int(n))
+            elif ld.per_item:
+                for t in ld.tags:
+                    lc.distributed_load(f"{group}_item_{t}", total_force=ld.vector(self.ndim))
             else:
                 lc.distributed_load(group, total_force=ld.vector(self.ndim))
         return lc
+
+    def has_linear_elements(self) -> bool:
+        """True if the analysis mesh uses first-order (linear) elements."""
+        return self.mesh is not None and any(b.order == 1 for b in self.mesh.domain_blocks())
+
+    # ------------------------------------------------------------------ solving
+    def set_gravity(self, on: bool, direction=None, magnitude: float | None = None) -> None:
+        """Gravity body force (rho g) on/off, its direction and magnitude (m/s^2)."""
+        if direction is not None:
+            d = np.zeros(3)
+            d[: len(direction)] = np.asarray(direction, dtype=float)[:3]
+            if self.ndim == 2 and abs(d[2]) > 1e-12:
+                raise ValueError("a 2D model has no z direction")
+            n = np.linalg.norm(d)
+            if n == 0:
+                raise ValueError("gravity direction must be a non-zero vector")
+            self.gravity_direction = tuple(float(x) for x in d / n)
+        if magnitude is not None:
+            if not magnitude > 0:
+                raise ValueError("gravity must be positive")
+            self.gravity_magnitude = float(magnitude)
+        self.gravity_on = bool(on)
+        self._changed()
+
+    def gravity_vector(self) -> np.ndarray:
+        d = self.gravity_direction or ((0.0, -1.0, 0.0) if self.ndim == 2 else (0.0, 0.0, -1.0))
+        return (self.gravity_magnitude * np.asarray(d))[: self.ndim]
+
+    def solve(self) -> StaticResult:
+        """Build the load case on the current mesh and run the static solver."""
+        if not self.has_model:
+            raise ValueError("open or create a model first")
+        if self.material is None:
+            raise ValueError("assign a material first (Material library)")
+        if self.mesh is None or not self.mesh_is_current:
+            raise ValueError("mesh the model first (Mesh button)")
+        if not self.fixtures:
+            raise ValueError("add at least one fixture: an unsupported part moves freely and cannot be solved")
+        if not self.loads and not self.gravity_on:
+            raise ValueError("add a load (or turn on gravity) first")
+        if self.gravity_on and self.material.density is None:
+            raise ValueError(f"{self.material.name} has no density, so gravity cannot be applied")
+        lc = self.build_load_case()
+        self.result = solve_static(lc, self.material, plane=self.plane,
+                                   gravity=self.gravity_vector() if self.gravity_on else None)
+        self._result_version = self._version
+        return self.result
+
+    # ------------------------------------------------------------------ mesh convergence
+    def run_convergence(self, *, adaptive: bool = True, tolerance: float = 0.02, target_error: float = 0.05,
+                        max_iterations: int = 6, max_elements: int | None = None, progress=None,
+                        criteria: tuple[str, ...] = ("displacement", "energy", "stress")):
+        """Automatic mesh convergence study: solve, estimate the error, refine, repeat.
+
+        Converged when every quantity in ``criteria`` ("displacement" = max displacement,
+        "energy" = strain energy, "stress" = max von Mises) changes by less than ``tolerance``
+        (relative) between two successive meshes. ``adaptive=True`` refines where the
+        Zienkiewicz-Zhu error is high, cutting the estimated error by ~40 % per step (never
+        coarsening); ``False`` refines everywhere (element size x 0.7 per step). ``progress(step)`` is called after every solve; returning
+        False stops the study. The finest mesh and its result are kept.
+        """
+        import time
+
+        from ..adaptivity import (ConvergenceStep, ConvergenceStudy, element_sizes, peak_element_size,
+                                  refined_sizes, size_field_data, strain_energy, zz_error)
+
+        if self._mesh_only:
+            raise ValueError("a model opened from a .msh file has no geometry to re-mesh")
+        if not 0 < tolerance < 1 or not 0 < target_error < 1:
+            raise ValueError("tolerance and target error must be between 0 and 1")
+        if max_iterations < 2:
+            raise ValueError("a convergence study needs at least 2 iterations")
+        criteria = tuple(criteria)
+        if not criteria or not set(criteria) <= {"displacement", "energy", "stress"}:
+            raise ValueError("criteria must be a non-empty subset of 'displacement', 'energy', 'stress'")
+        if max_elements is None:
+            max_elements = 60_000 if self.model_dim == 3 else 40_000
+        if self.mesh is None or not self.mesh_is_current or self.has_linear_elements():
+            self.generate_mesh(replace(self.mesh_settings, order=2))
+        t_char = self.characteristic_thickness()
+        h_min = max(t_char / 100.0, self.size / 5000.0)
+        h_max = max(self.size / 10.0, h_min * 2)
+        steps: list = []
+        converged, reason = False, ""
+        singular_note = ""
+        # Gmsh builds tetrahedra ~22 % larger than the requested size (triangles match it), so
+        # size requests are divided by this factor; otherwise each re-mesh would drift coarser.
+        calibration = 1.22 if self.model_dim == 3 else 1.0
+        for k in range(max_iterations):
+            t0 = time.perf_counter()
+            res = self.solve()
+            est = zz_error(res)
+            sizes_now = element_sizes(res)
+            step = ConvergenceStep(
+                iteration=k + 1, n_nodes=res.mesh.n_nodes, n_elements=res.mesh.n_elements,
+                dofs=res.load_case.n_dofs, max_displacement=float(res.displacement_magnitude.max()),
+                strain_energy=strain_energy(res), max_von_mises=res.peak("von Mises stress")[0],
+                error_percent=100 * est.relative_error, seconds=time.perf_counter() - t0)
+            if steps:
+                prev = steps[-1]
+
+                def rel(a, b):
+                    return abs(a - b) / max(abs(a), 1e-300)
+                step.change_displacement = rel(step.max_displacement, prev.max_displacement)
+                step.change_energy = rel(step.strain_energy, prev.strain_energy)
+                step.change_von_mises = rel(step.max_von_mises, prev.max_von_mises)
+            steps.append(step)
+            if progress is not None and progress(step) is False:
+                reason = "stopped by the user"
+                break
+            # A peak stress that is still growing although it already sits in the smallest
+            # allowed elements is a stress singularity (sharp inside corner, point load, fixed
+            # edge): it would only stop growing because the mesh cannot get finer, so it must not
+            # count towards convergence. (A real stress concentration, e.g. at a hole, settles.)
+            stress_growing = step.change_von_mises is not None and step.change_von_mises > tolerance
+            if "stress" in criteria and not singular_note and stress_growing:
+                node = res.peak("von Mises stress")[1]
+                if peak_element_size(res, node, sizes_now) <= 1.6 * calibration * h_min:
+                    singular_note = ("the peak von Mises stress sits in the smallest elements and keeps "
+                                     "growing with refinement - a stress singularity (sharp inside corner, "
+                                     "point load or fixed edge). It was left out of the convergence test; "
+                                     "read stresses away from that spot")
+                    criteria = tuple(c for c in criteria if c != "stress") or ("displacement", "energy")
+            changes = {"displacement": step.change_displacement, "energy": step.change_energy,
+                       "stress": step.change_von_mises}
+            names = {"displacement": "max displacement", "energy": "strain energy",
+                     "stress": "max von Mises stress"}
+            if step.change_displacement is not None and all(changes[c] <= tolerance for c in criteria):
+                converged = True
+                reason = (" and ".join(names[c] for c in criteria) + f" changed by less than "
+                          f"{100 * tolerance:g} % (estimated error {step.error_percent:.2f} %)")
+                break
+            if k == max_iterations - 1:
+                reason = f"reached {max_iterations} iterations"
+                if step.change_displacement is not None:
+                    still = [names[c] for c in criteria if changes[c] > tolerance]
+                    reason += "; still changing: " + ", ".join(
+                        f"{n} ({100 * changes[c]:.2g} %)" for n, c in zip(still, [c for c in criteria if changes[c] > tolerance]))
+                    if "stress" in criteria and changes["stress"] > tolerance and changes["displacement"] <= tolerance:
+                        reason += (". The peak stress keeps growing while displacements have converged: this is "
+                                   "usually a stress singularity (sharp inside corner, point load or fixed edge), "
+                                   "where the peak never converges - judge stresses away from that spot")
+                break
+            target = min(target_error, 0.6 * est.relative_error) if adaptive else target_error
+            sizes, predicted = refined_sizes(res, est, target, h_min=calibration * h_min,
+                                             h_max=calibration * h_max, max_elements=max_elements,
+                                             uniform=not adaptive)
+            sizes = [hn / calibration for hn in sizes]       # ask Gmsh for what it will really build
+            if k > 0 and step.n_elements >= 0.9 * max_elements and predicted >= 0.9 * max_elements:
+                reason = f"element limit ({max_elements}) reached"
+                break
+            t0 = time.perf_counter()
+            self.generate_mesh(size_field=size_field_data(res, sizes), size_limits=(h_min, h_max))
+            self.mesh_note = f"{'adaptive' if adaptive else 'uniform'} refinement {k + 1}"
+        if not self.result_is_current:
+            self.solve()
+        if singular_note:
+            reason = f"{reason}. Note: {singular_note}"
+        if any(ld.dim == 0 for ld in self.loads):
+            reason += (". Point loads make the displacement right under the load grow with refinement too; "
+                       "apply forces on faces or edges for a clean convergence study")
+        study = ConvergenceStudy(steps, converged, reason, tolerance, target_error, adaptive)
+        self.convergence = study
+        return study
 
     # ------------------------------------------------------------------ checks
     def issues(self) -> list[tuple[str, str]]:
@@ -733,6 +1031,23 @@ class Project:
             out.append(("ok" if report.ok else "warning",
                         f"Mesh: {self.mesh.n_elements} elements, {self.mesh.n_nodes} nodes"
                         + ("" if report.ok else " (mesh check found problems)")))
+            if self.has_linear_elements():
+                out.append(("warning", "Linear elements are too stiff in bending: "
+                                       "use Quadratic in the Mesh dialog"))
+            if not self._mesh_only:
+                t = self.characteristic_thickness()
+                h = self.mesh_settings.size or self.default_mesh_size()
+                if h > 0.75 * t:
+                    out.append(("warning", f"Elements ({h:.3g} mm) are coarse for the ~{t:.3g} mm thick "
+                                           f"section: use about {t / 2:.2g} mm or less"))
+        if self.result is None:
+            out.append(("warning", "Not solved yet (Solve button)"))
+        elif not self.result_is_current:
+            out.append(("warning", "Model changed since the last solve: solve again"))
+        else:
+            fos, _ = self.result.peak("Factor of safety")
+            out.append(("ok" if fos >= 1 else "warning",
+                        f"Solved: min factor of safety {fos:.3g}" + ("  (yields!)" if fos < 1 else "")))
         return out
 
     def summary_lines(self) -> list[str]:

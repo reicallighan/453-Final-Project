@@ -120,3 +120,112 @@ def test_material_dialog_assigns(window, app):
     dlg.units.setCurrentText("GPa")
     assert dlg.table.item(4, 1).text() == "68.9"
     dlg.close()
+
+
+def test_solve_and_results_view(window, app, monkeypatch):
+    import fea.gui.main_window as mw
+
+    monkeypatch.setattr(mw.SolveDialog, "exec", lambda self: True)       # accept the dialog
+    p = window.project
+    p.new_shape("rectangle", width=100, height=20)
+    window._after_model_loaded()
+    left = [e.tag for e in p.entities(1) if abs(e.centroid[0]) < 1e-5]
+    right = [e.tag for e in p.entities(1) if abs(e.centroid[0] - 100) < 1e-5]
+    p.add_fixture(1, left)
+    p.add_load("force", 1, right, 100, (0, -1, 0))
+    p.set_material(get_material("6061"))
+    p.generate_mesh(MeshSettings(size=4, order=2))
+    window.refresh(redraw=True)
+    window.solve()
+    app.processEvents()
+    assert p.result_is_current and window.showing_results
+    assert window.results_box.isVisibleTo(window)
+    assert window.field_combo.currentText() == "von Mises stress"
+    assert window.viewer.plotter.scalar_bars                              # coloured result with a scale bar
+    for field in ("Displacement Y", "Factor of safety", "Max principal stress (σ1)"):
+        window.field_combo.setCurrentText(field)
+        app.processEvents()
+    window.scale_spin.setValue(10.0)
+    window.deformed.setChecked(False)
+    tree = [window.tree.topLevelItem(i) for i in range(window.tree.topLevelItemCount())]
+    results = next(it for it in tree if it.text(0) == "Results")
+    assert "Max displacement" in results.child(0).text(0)
+    # changing the model makes the result stale and returns to the model view
+    p.add_load("force", 1, right, 50, (1, 0, 0))
+    window.refresh()
+    assert not window.showing_results and not window.results_box.isVisibleTo(window)
+
+
+def test_solve_without_material_explains(window, monkeypatch):
+    messages = []
+    monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *a: messages.append(a[2]))
+    window.project.new_shape("box")
+    window._after_model_loaded()
+    window.solve()
+    assert messages and "material" in messages[0] and "fixture" in messages[0]
+
+
+
+def test_load_dialog_per_item(window, app):
+    window.project.new_shape("box")
+    window._after_model_loaded()
+    faces = [e.tag for e in window.project.entities(2)][:2]
+    window.add_load()
+    dlg = window._open_dialog
+    assert dlg.form.isRowVisible(dlg.distribution)
+    dlg.picker.set_checked(2, faces)
+    dlg.distribution.setCurrentIndex(1)
+    dlg._submit()
+    app.processEvents()
+    assert window.project.loads[0].distribution == "per_item"
+    window.add_load(window.project.loads[0])                  # editing keeps the choice
+    assert window._open_dialog.distribution.currentData() == "per_item"
+    window._open_dialog.kind.setCurrentIndex(1)               # pressure: no Total/Per item row
+    assert not window._open_dialog.form.isRowVisible(window._open_dialog.distribution)
+    window._open_dialog.close()
+
+
+def test_solve_offers_quadratic_remesh(window, app, monkeypatch):
+    import fea.gui.main_window as mw
+
+    monkeypatch.setattr(mw.SolveDialog, "exec", lambda self: True)
+    chosen = {}
+
+    def fake_exec(box):
+        chosen["text"] = box.text()
+        box_buttons = {b.text(): b for b in box.buttons()}
+        box.clickedButton = lambda: box_buttons["Re-mesh quadratic"]
+        return 0
+
+    monkeypatch.setattr(QtWidgets.QMessageBox, "exec", fake_exec)
+    p = window.project
+    p.new_shape("box", length=100, width=10, height=10)
+    window._after_model_loaded()
+    p.add_fixture(2, [e.tag for e in p.entities(2) if abs(e.centroid[0]) < 1e-5])
+    p.add_load("force", 2, [e.tag for e in p.entities(2) if abs(e.centroid[0] - 100) < 1e-5], 10, (0, 0, -1))
+    p.set_material(get_material("A36"))
+    p.generate_mesh(MeshSettings(size=5, order=1))
+    window.solve()
+    assert "linear elements" in chosen["text"]
+    assert not p.has_linear_elements() and p.result_is_current
+
+
+def test_convergence_button(window, app, monkeypatch):
+    import fea.gui.main_window as mw
+
+    shown = []
+    monkeypatch.setattr(mw.ConvergenceDialog, "exec", lambda self: True)
+    monkeypatch.setattr(mw.ConvergenceResultsDialog, "exec", lambda self: shown.append(self) or 0)
+    p = window.project
+    p.new_shape("rectangle", width=100, height=20)
+    window._after_model_loaded()
+    p.add_fixture(1, [e.tag for e in p.entities(1) if abs(e.centroid[0]) < 1e-5])
+    p.add_load("force", 1, [e.tag for e in p.entities(1) if abs(e.centroid[0] - 100) < 1e-5], 100, (0, -1, 0))
+    p.set_material(get_material("A36"))
+    window.convergence()
+    app.processEvents()
+    assert shown and p.convergence is not None and window.showing_results
+    tree = "\n".join(window.tree.topLevelItem(i).child(j).text(0)
+                     for i in range(window.tree.topLevelItemCount())
+                     for j in range(window.tree.topLevelItem(i).childCount()))
+    assert "meshes" in tree and "refinement" in tree
