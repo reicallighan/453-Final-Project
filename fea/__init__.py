@@ -3,6 +3,7 @@
 Stage 1: access to Gmsh and import of Gmsh meshes (:mod:`fea.mesh`).
 Stage 2: linear-elastic material library (:mod:`fea.materials`).
 Stage 3: supports and loads (:mod:`fea.boundary_conditions`).
+Stage 4: linear-elastic static solver (:mod:`fea.solver`, :mod:`fea.constitutive`, :mod:`fea.elements`).
 
 Example
 -------
@@ -34,9 +35,13 @@ from .mesh import (
 )
 from .materials import MATERIAL_LIBRARY, Material, get_material, list_materials, material_table
 from .boundary_conditions import LoadCase
+from .solver import SolverError, StaticResult, solve_static
 
 __all__ = [
     "LoadCase",
+    "solve_static",
+    "StaticResult",
+    "SolverError",
     "MATERIAL_LIBRARY",
     "Material",
     "get_material",

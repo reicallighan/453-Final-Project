@@ -76,6 +76,8 @@ class Material:
         Shear modulus, MPa. Computed as ``E / (2 (1 + nu))`` when omitted.
     description : str, optional
         Condition / notes, e.g. ``"annealed"``.
+    density : float, optional
+        Mass density in kg/m^3 (only needed for gravity loads).
     """
 
     name: str
@@ -84,6 +86,7 @@ class Material:
     yield_strength: float
     G: float | None = None
     description: str = ""
+    density: float | None = None
 
     def __post_init__(self) -> None:
         if not self.name or not str(self.name).strip():
@@ -98,6 +101,10 @@ class Material:
         object.__setattr__(self, "E", float(self.E))
         object.__setattr__(self, "nu", float(self.nu))
         object.__setattr__(self, "yield_strength", float(self.yield_strength))
+        if self.density is not None:
+            if not isinstance(self.density, (int, float)) or not self.density > 0:
+                raise ValueError(f"{self.name}: density must be a positive number (kg/m^3), got {self.density!r}")
+            object.__setattr__(self, "density", float(self.density))
 
         g_isotropic = self.E / (2.0 * (1.0 + self.nu))
         if self.G is None:
@@ -123,6 +130,12 @@ class Material:
     def lame_lambda(self) -> float:
         """First Lamé parameter ``lambda = E nu / ((1 + nu)(1 - 2 nu))``, MPa."""
         return self.E * self.nu / ((1.0 + self.nu) * (1.0 - 2.0 * self.nu))
+
+    def weight_density(self, g: float = 9.80665) -> float:
+        """Weight per volume rho*g in N/mm^3 (density kg/m^3 * g m/s^2 * 1e-9)."""
+        if self.density is None:
+            raise ValueError(f"{self.name}: no density given, so gravity cannot be applied")
+        return self.density * g * 1e-9
 
     def in_units(self, unit: str = "MPa") -> dict[str, float]:
         """Return ``E``, ``G`` and ``yield_strength`` converted to ``unit`` (plus ``nu``).
@@ -157,23 +170,23 @@ def _key(text: str) -> str:
 
 # Typical room-temperature properties, MPa. G is derived from E and nu.
 _LIBRARY_DATA = [
-    # name,                          E (MPa),  nu,    Sy (MPa), condition
-    ("Structural Steel ASTM A36",     200_000, 0.26,  250, "hot rolled plate/shapes"),
-    ("Steel AISI 1018",               205_000, 0.29,  370, "cold drawn"),
-    ("Steel AISI 4140",               205_000, 0.29,  417, "annealed"),
-    ("Stainless Steel 304",           193_000, 0.29,  215, "annealed"),
-    ("Aluminum 6061-T6",               68_900, 0.33,  276, "T6 temper"),
-    ("Aluminum 7075-T6",               71_700, 0.33,  503, "T6 temper"),
-    ("Aluminum 2024-T3",               73_100, 0.33,  345, "T3 temper"),
-    ("Titanium Ti-6Al-4V",            113_800, 0.342, 880, "Grade 5, annealed"),
-    ("Copper C11000",                 115_000, 0.31,   69, "annealed"),
-    ("Brass C26000",                  110_000, 0.375,  75, "cartridge brass, annealed"),
+    # name,                          E (MPa),  nu,    Sy (MPa), condition,             density (kg/m^3)
+    ("Structural Steel ASTM A36",     200_000, 0.26,  250, "hot rolled plate/shapes", 7850),
+    ("Steel AISI 1018",               205_000, 0.29,  370, "cold drawn",              7870),
+    ("Steel AISI 4140",               205_000, 0.29,  417, "annealed",                7850),
+    ("Stainless Steel 304",           193_000, 0.29,  215, "annealed",                8000),
+    ("Aluminum 6061-T6",               68_900, 0.33,  276, "T6 temper",               2700),
+    ("Aluminum 7075-T6",               71_700, 0.33,  503, "T6 temper",               2810),
+    ("Aluminum 2024-T3",               73_100, 0.33,  345, "T3 temper",               2780),
+    ("Titanium Ti-6Al-4V",            113_800, 0.342, 880, "Grade 5, annealed",       4430),
+    ("Copper C11000",                 115_000, 0.31,   69, "annealed",                8890),
+    ("Brass C26000",                  110_000, 0.375,  75, "cartridge brass, annealed", 8530),
 ]
 
 #: The built-in materials, keyed by display name.
 MATERIAL_LIBRARY: dict[str, Material] = {
-    name: Material(name, E=E, nu=nu, yield_strength=sy, description=cond)
-    for name, E, nu, sy, cond in _LIBRARY_DATA
+    name: Material(name, E=E, nu=nu, yield_strength=sy, description=cond, density=rho)
+    for name, E, nu, sy, cond, rho in _LIBRARY_DATA
 }
 
 
@@ -230,10 +243,12 @@ def material_table(unit: str = "MPa", materials: list[Material] | None = None) -
             return f"{v:,.0f}"
         return f"{v:.4g}"
 
-    header = ("Material", f"E ({unit_label})", "nu", f"G ({unit_label})", f"Yield ({unit_label})", "Condition")
-    rows = [(m.name, fmt(m.E), f"{m.nu:g}", fmt(m.G), fmt(m.yield_strength), m.description) for m in mats]
+    header = ("Material", f"E ({unit_label})", "nu", f"G ({unit_label})", f"Yield ({unit_label})",
+              "Density (kg/m^3)", "Condition")
+    rows = [(m.name, fmt(m.E), f"{m.nu:g}", fmt(m.G), fmt(m.yield_strength),
+             f"{m.density:,.0f}" if m.density else "-", m.description) for m in mats]
     widths = [max(len(r[i]) for r in [header, *rows]) for i in range(len(header))]
-    numeric = {1, 2, 3, 4}
+    numeric = {1, 2, 3, 4, 5}
 
     def line(cells) -> str:
         return "  ".join(c.rjust(w) if i in numeric else c.ljust(w) for i, (c, w) in enumerate(zip(cells, widths))).rstrip()
