@@ -39,6 +39,23 @@ echo Installing the packages the FEA app needs...
 "%PY%" -m pip install --upgrade pip
 "%PY%" -m pip install -r requirements.txt
 if errorlevel 1 goto install_failed
+
+rem Warm-up: run the app once, hidden (model, mesh, solve, results). On Windows with
+rem Smart App Control the newly installed 3D-library files are checked the first time they
+rem load and can be refused until the check finishes, so retry for up to ~80 seconds here
+rem instead of failing when the app is first opened.
+echo.
+echo Checking the installation (Windows may take a minute to approve the new files)...
+for /l %%i in (1,1,8) do (
+    "%PY%" -m fea.gui.app --smoke-test --quiet >nul 2>nul && goto warm_ok
+    echo   still checking, attempt %%i of 8...
+    timeout /t 10 /nobreak >nul
+)
+echo.
+echo WARNING: the installation check did not pass. The app may need a minute before it
+echo starts; if it keeps failing see INSTRUCTIONS.md, section 6 (Troubleshooting).
+pause
+:warm_ok
 copy /y "requirements.txt" "%STAMP%" >nul
 
 :launch

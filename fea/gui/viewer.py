@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import numpy as np
-import pyvista as pv
-from pyvistaqt import QtInteractor
+from . import vtk_guard
+
+vtk_guard.install()   # before PyVista: tolerate optional VTK modules blocked by Windows
+
+import pyvista as pv  # noqa: E402
+from pyvistaqt import QtInteractor  # noqa: E402
 from PySide6 import QtCore, QtWidgets
-from vtkmodules.vtkRenderingCore import vtkCellPicker
+from vtkmodules.vtkRenderingCore import vtkCellPicker  # noqa: E402
 
 from .project import DisplayData, Fixture, Load, Project
 
@@ -124,7 +128,11 @@ class ModelViewer(QtWidgets.QWidget):
             iren = self.plotter.iren.interactor
             iren.AddObserver("LeftButtonPressEvent", self._on_press, 10.0)
             iren.AddObserver("LeftButtonReleaseEvent", self._on_release, 10.0)
-        self.plotter.add_axes(color="#30343b")
+        if "vtkInteractionWidgets" not in vtk_guard.stubbed:   # axes marker needs VTK widgets
+            try:
+                self.plotter.add_axes(color="#30343b")
+            except Exception:
+                pass
         self._show_empty()
 
     # ------------------------------------------------------------------ building the scene

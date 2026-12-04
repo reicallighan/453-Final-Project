@@ -13,6 +13,12 @@ import traceback
 from pathlib import Path
 
 
+SMART_APP_CONTROL_MESSAGE = (
+    "Windows Smart App Control is still checking the app's 3D-library files (this happens "
+    "after a new install). Wait a minute and start the app again.\n\nIf it keeps happening, "
+    "see INSTRUCTIONS.md, section 6 (Troubleshooting).")
+
+
 def log_path() -> Path:
     base = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".cache")
     p = Path(base) / "megn453-fea" / "app.log"
@@ -44,6 +50,8 @@ def run(path: str | None = None, *, smoke_test: bool = False) -> int:
 
         from .main_window import MainWindow
     except ImportError as exc:
+        if "Application Control" in str(exc):
+            raise ImportError(SMART_APP_CONTROL_MESSAGE) from exc
         raise ImportError(
             f"The GUI could not load ({exc}). Install its packages with "
             "'pip install -r requirements.txt' (FEA App.bat does this automatically)."
@@ -64,15 +72,26 @@ def run(path: str | None = None, *, smoke_test: bool = False) -> int:
 
     sys.excepthook = excepthook
     window = MainWindow()
-    if smoke_test:   # used to check an installation: build everything, render once, quit
+    if smoke_test:   # check an installation: model, mesh, solve, results view, charts - then quit
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg  # noqa: F401 (charts)
+
+        from ..materials import get_material
+
         window.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)
         window.show()
-        window.project.new_shape("plate_with_hole")
+        p = window.project
+        p.new_shape("plate_with_hole")
         window._after_model_loaded()
-        window.project.generate_mesh()
+        edges = p.entities(1)
+        p.add_fixture(1, [min(edges, key=lambda e: e.centroid[0]).tag])
+        p.add_load("force", 1, [max(edges, key=lambda e: e.centroid[0]).tag], 100, (1, 0, 0))
+        p.set_material(get_material("A36"))
+        p.generate_mesh()
         window.refresh(redraw=True)
+        result = p.solve()
+        window.viewer.show_result(result, "von Mises stress")
         app.processEvents()
-        ok = window.project.mesh is not None and window.viewer.data is not None
+        ok = p.mesh is not None and bool(window.viewer.plotter.scalar_bars)
         window.close()
         print("FEA app smoke test:", "OK" if ok else "FAILED")
         return 0 if ok else 1
@@ -94,7 +113,8 @@ def main(argv: list[str] | None = None) -> int:
     """Entry point for the launcher: logs output, shows fatal errors in a message box."""
     args = list(sys.argv[1:] if argv is None else argv)
     smoke = "--smoke-test" in args
-    args = [a for a in args if a != "--smoke-test"]
+    quiet = "--quiet" in args            # no message boxes (used by the installer's warm-up)
+    args = [a for a in args if a not in ("--smoke-test", "--quiet")]
     path = args[0] if args else None
     if sys.stdout is None or sys.stderr is None:   # pythonw: no console, keep output in the log
         log = open(log_path(), "a", encoding="utf-8", buffering=1)
@@ -105,7 +125,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         text = "".join(traceback.format_exception(exc))
         _write_log(text)
-        _fatal_message(f"The FEA app could not start:\n\n{exc}\n\nDetails: {log_path()}")
+        if not quiet:
+            _fatal_message(f"The FEA app could not start:\n\n{exc}\n\nDetails: {log_path()}")
         return 1
 
 

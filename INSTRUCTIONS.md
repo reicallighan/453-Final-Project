@@ -183,7 +183,8 @@ STEP, IGES and SolidWorks parts are read in mm automatically. **Keep STL files i
 | Problem | Fix |
 |---|---|
 | "Could not find Python" | Install Python 3.10+ from python.org with **Add to PATH** ticked, then start again. |
-| First start is very slow or seems stuck | Normal: the packages are downloading, and Windows Smart App Control is checking the new files. Give it a few minutes. |
+| First start is very slow or seems stuck | Normal: the packages are downloading, then setup runs a quick installation check while Windows Smart App Control approves the new files. Give it a few minutes. |
+| "Windows Smart App Control is still checking..." or "An Application Control policy has blocked this file" | Windows has not finished approving the new 3D-library files yet (only right after installing). Wait a minute and start again. If it never goes away, Smart App Control is permanently blocking a file: send `app.log` to the team. Turning Smart App Control off fixes it, but Windows only lets you turn it back on by reinstalling, so ask before doing that. |
 | App doesn't open / closes at once | Open `%LOCALAPPDATA%\megn453-fea\app.log` and send it to the team. |
 | `.sldprt` won't open | It needs SolidWorks on this PC. Otherwise export STEP from SolidWorks and open that. |
 | "Not held well enough" when solving | The part can still slide or spin. Add fixtures, e.g. fix one face fully. |
