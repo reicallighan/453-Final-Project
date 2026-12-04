@@ -3,14 +3,70 @@ Create a feature to input user defined material properties for a linear elastic 
 
 Apply Boundary Conditions and initial loads:
 
+for our solver we want to add an input were we can apply boundary conditions where every we want on the part, these boundary conditions that we want to apply are  
+• Fixed support: Locks all translational and rotational DOFs at a location.
+• Pinned / hinge support: Prevents translation in selected directions while allowing rotation about an axis.
+• Roller / frictionless support
+
+now we want to add an options were we can add a load onto the part we have imported after the mesh is done, we want the options to apply 
+moment
+point load
+distributed load
+over and at any point on the part 
 
 Apply Constitutive laws, 5 Ingredients:
 - Check equilibrium and time step through each mesh object to solve
 
-Solver:
+Solver: these equations are our governing equations that must remain and must be used to make the FEA solver pleas inclused these equations
+1. Equations of Equilibrium (Force Balance) 
+x-direction: xx+yxy+zxz+X=0
+y-direction: yy+xyx+yzz+Y=0
+z-direction: zz+xzx+yzy+Z=0
+
+2. Strain–Displacement Relations (Kinematics) 
+Normal strains:
+xx=uxx,yy=uyy,zz=uzz
+xy=12uyx+uxy,yz=12uyz+uzy,xz=12uxz+uzx
+
+3. Saint-Venant Compatibility Equations 
+Equations (1)–(3):
+2xyz2+2zzy2-22yzyz=0
+2zzx2+2xxz2-22zxzx=0
+2xxy2+2yyx2-22xyxy=0
+
+Equations (4)–(6):
+2xxyz+2yzx2-2xyzx-2xzyx=0
+2yyzx+2zxy2-2yzyx-2yxzy=0
+2zzxy+2xyz2-2yzzx-2zxzy=0
+
+4. Constitutive Equations (Generalized Hooke's Law + Thermal Strain) 
+Form A: Stress in Terms of Strain (Stiffness Form — New on this sheet)
+Normal stresses:
+xx=E(1+)(1-2)(1-)xx+yy+zz-ET1-2
+yy=E(1+)(1-2)xx+(1-)yy+zz-ET1-2
+zz=E(1+)(1-2)xx+yy+(1-)zz-ET1-2
+Shear stresses:
+yz=E(1+)(1-2)1-222yz=E2(1+)yz=yz
+xz=E(1+)(1-2)(1-2)xz=xz
+xy=E(1+)(1-2)(1-2)xy=xy
+Form B: Strain in Terms of Stress (Compliance Form)
+Normal strains:
+xx=1Exx-yy-zz+T
+yy=1E-xx+yy-zz+T
+zz=1E-xx-yy+zz+T
+
+Engineering shear strains:
+yz=2yz=2E(1+)yz=yz
+xz=2xz=2E(1+)xz=xz
+xy=2xy=2E(1+)xy=xy
+
 
 
 Results and Graphs:
+we want to be able to display a few different features the user can access after the solver has ran 
+display the min and max stress location on the part 
+we want to be able to view a displacement graph after the force has been applyed
+the part must show stress as a color gradient for example where there is low stress is green and high stress is red just like in Solidowrks 
 
 
 User Interface:
