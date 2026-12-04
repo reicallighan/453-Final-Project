@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Generated example output (PNGs, meshes written by the example scripts).
+# NOTE: .msh files are NOT ignored in general -- tests/data/*.msh are tracked fixtures.
+examples/output/
