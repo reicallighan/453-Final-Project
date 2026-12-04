@@ -341,3 +341,27 @@ def test_force_total_vs_per_item(project):
     assert project.make_load("pressure", 2, faces, 1.0, distribution="per_item").distribution == "total"
     with pytest.raises(ValueError, match="distribution"):
         project.make_load("force", 2, faces, 1.0, (0, 0, 1), distribution="each")
+
+
+def test_folded_quadratic_elements_are_repaired(project):
+    import gmsh
+
+    from fea.gui.project import from_gmsh_model
+    from fea.solver import invalid_elements
+
+    project.new_shape("box", length=20, width=10, height=10)
+    project.generate_mesh(MeshSettings(size=4, order=2))
+    assert not invalid_elements(project.mesh)
+    # fold one tet10: drag a mid-side node far through the opposite face
+    _, nodes = gmsh.model.mesh.getElementsByType(11)
+    tags = np.asarray(nodes, dtype=np.int64).reshape(-1, 10)
+    corner_tags, mid = tags[0, :4], int(tags[0, 4])            # node 4 sits on edge 0-1
+    xyz = np.array([gmsh.model.mesh.getNode(int(t))[0] for t in corner_tags])
+    pushed = xyz[[0, 1]].mean(axis=0) + 3.0 * (xyz[[2, 3]].mean(axis=0) - xyz[[0, 1]].mean(axis=0))
+    _, _, dim, tag = gmsh.model.mesh.getNode(mid)
+    gmsh.model.mesh.setNode(mid, list(pushed), [])
+    project.mesh = from_gmsh_model()
+    assert invalid_elements(project.mesh)                       # the check finds it
+    project._repair_invalid_elements()
+    assert not invalid_elements(project.mesh)                   # ... and the repair fixes it
+    assert project.mesh_repair_note and "still inverted" not in project.mesh_repair_note

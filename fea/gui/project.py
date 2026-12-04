@@ -240,6 +240,7 @@ class Project:
         self.result: StaticResult | None = None
         self.convergence = None          # last ConvergenceStudy
         self.mesh_note = ""              # e.g. "adaptive, 4 iterations"
+        self.mesh_repair_note = ""       # set when folded elements had to be repaired
         self._version = 0               # bumped by every change; results remember the version
         self._result_version = -1
 
@@ -793,9 +794,58 @@ class Project:
         self._preview = False
         self._sync_groups()
         self.mesh = from_gmsh_model()
+        self.mesh_repair_note = ""
+        if not self._mesh_only:
+            self._repair_invalid_elements()
         self.mesh_is_current = True
         self._changed()
         return self.mesh
+
+    def _repair_invalid_elements(self) -> None:
+        """Fix elements that fold over (det J <= 0) right after meshing.
+
+        Curved second-order elements next to small or faceted surface features (typical
+        for STL files and after adaptive refinement) can turn inside out. First Gmsh's
+        high-order optimizer untangles them; if that is not enough, the mid-side nodes are
+        put on straight edges (straight-sided quadratic elements cannot fold). Linear
+        elements get Gmsh's standard mesh optimizer.
+        """
+        from ..solver import invalid_elements
+
+        gmsh = self._gmsh
+        bad = invalid_elements(self.mesh)
+        if not bad:
+            return
+        n_bad = sum(len(v) for v in bad.values())
+        order = max(b.order for b in self.mesh.domain_blocks())
+        steps = (["HighOrder", "HighOrderElastic"] if order > 1 else ["", "Netgen"])
+        for method in steps:
+            try:
+                gmsh.model.mesh.optimize(method)
+            except Exception:
+                continue
+            self._sync_groups()
+            self.mesh = from_gmsh_model()
+            if not invalid_elements(self.mesh):
+                self.mesh_repair_note = f"repaired {n_bad} folded element(s) (Gmsh {method or 'default'} optimizer)"
+                return
+        if order > 1:                      # last resort: straight-sided quadratic elements
+            saved = gmsh.option.getNumber("Mesh.SecondOrderLinear")
+            try:
+                gmsh.option.setNumber("Mesh.SecondOrderLinear", 1)
+                gmsh.model.mesh.setOrder(1)
+                gmsh.model.mesh.setOrder(order)
+            finally:
+                gmsh.option.setNumber("Mesh.SecondOrderLinear", saved)
+            self._sync_groups()
+            self.mesh = from_gmsh_model()
+            left = invalid_elements(self.mesh)
+            if not left:
+                self.mesh_repair_note = (f"{n_bad} curved element(s) folded over; used straight-sided quadratic "
+                                         "elements (mid-side nodes on straight edges)")
+                return
+            n_bad = sum(len(v) for v in left.values())
+        self.mesh_repair_note = f"{n_bad} element(s) are still inverted - try a different element size"
 
     def _sync_groups(self) -> None:
         """(Re)create the physical groups for the domain, fixtures and loads."""
@@ -1031,6 +1081,9 @@ class Project:
             out.append(("ok" if report.ok else "warning",
                         f"Mesh: {self.mesh.n_elements} elements, {self.mesh.n_nodes} nodes"
                         + ("" if report.ok else " (mesh check found problems)")))
+            if self.mesh_repair_note:
+                out.append(("warning" if "still inverted" in self.mesh_repair_note else "ok",
+                            "Mesh " + self.mesh_repair_note))
             if self.has_linear_elements():
                 out.append(("warning", "Linear elements are too stiff in bending: "
                                        "use Quadratic in the Mesh dialog"))

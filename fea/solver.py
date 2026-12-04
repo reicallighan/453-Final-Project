@@ -40,7 +40,7 @@ from .materials import Material
 from .mesh.element_types import ElementType
 from .mesh.mesh import ElementBlock
 
-__all__ = ["solve_static", "StaticResult", "ElementResults", "FIELDS", "SolverError"]
+__all__ = ["solve_static", "StaticResult", "ElementResults", "FIELDS", "SolverError", "invalid_elements"]
 
 GRAVITY = 9.80665  # m/s^2
 
@@ -114,6 +114,33 @@ def _B(dNdx: np.ndarray, ndim: int) -> np.ndarray:
     B[:, :, 5, 0::3] = dy                     # gamma_xy = du_x/dy + du_y/dx
     B[:, :, 5, 1::3] = dx
     return B
+
+
+def invalid_elements(mesh) -> dict[str, np.ndarray]:
+    """Elements whose Jacobian determinant is <= 0 at a stiffness integration point or a node.
+
+    Returns {block name: element indices}; empty dict if the mesh is valid. Curved
+    second-order elements against small or faceted surface features can fold over.
+    """
+    ndim = mesh.dim if mesh.dim == 3 else 2
+    out = {}
+    for blk in mesh.domain_blocks():
+        if not supported(blk.etype):
+            continue
+        pts, _ = _rule(blk.etype)
+        nodes = np.asarray(blk.etype.local_coords, dtype=float)[:, : blk.etype.dim]
+        check = np.vstack([pts, nodes])
+        bad = []
+        for sl in _chunks(len(blk), len(check) * blk.etype.num_nodes * 9):
+            X = mesh.nodes[blk.connectivity[sl]][:, :, :ndim]
+            _, dN = shape_functions(blk.etype, check)
+            det = np.linalg.det(np.einsum("ead,qak->eqdk", X, dN))
+            scale = np.abs(det).max(axis=1, keepdims=True) + 1e-300
+            bad.append(np.flatnonzero((det <= 1e-12 * scale).any(axis=1)) + sl.start)
+        idx = np.concatenate(bad) if bad else np.zeros(0, dtype=int)
+        if idx.size:
+            out[blk.name] = idx
+    return out
 
 
 def _chunks(n: int, per_element: int, budget: int = 30_000_000):
@@ -356,7 +383,8 @@ def solve_static(load_case: LoadCase, material: Material, *, plane: str = "stres
             if np.any(det <= 0):
                 bad = int(np.flatnonzero((det <= 0).any(axis=1))[0]) + sl.start
                 raise SolverError(f"{blk.name} element {int(blk.element_tags[bad])} is inverted or degenerate "
-                                  "(det J <= 0); re-mesh or keep fix_orientation=True when importing")
+                                  "(det J <= 0). Re-mesh (a slightly different element size usually helps); "
+                                  "when importing meshes keep fix_orientation=True")
             B = _B(dNdx, ndim)
             dV = det * w * thick
             ke = np.einsum("eqvi,vw,eqwj,eq->eij", B, D, B, dV, optimize=True)
