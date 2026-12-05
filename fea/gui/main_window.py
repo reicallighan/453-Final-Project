@@ -521,15 +521,21 @@ class MainWindow(QtWidgets.QMainWindow):
         dlg.previewChanged.connect(lambda sel: self.viewer.highlight(*(sel if sel else (None,))))
         dlg.submitted.connect(self._item_submitted)
         dlg.finished.connect(lambda _r: self._item_dialog_closed(dlg))
-        # the dialog's list follows the view, so switch the view to the dimension being edited
-        checked = dlg.picker.checked()
-        if checked:
-            self.set_selection_mode(checked[0])
-        dlg.picker.dim_combo.currentIndexChanged.connect(
-            lambda _i: self.set_selection_mode(dlg.picker.dim_combo.currentData())
-            if dlg.picker.dim_combo.currentData() is not None else None)
+        # the dialog's list follows the view, so the view picks the kind of entity the list shows
+        # (also when the list switches, e.g. to faces only for a roller or pressure)
+        self._follow_picker_dim(dlg)
+        dlg.picker.changed.connect(lambda d=dlg: self._follow_picker_dim(d))
         dlg.move(self.geometry().topRight() - QtCore.QPoint(dlg.width() + 40, -90))
         dlg.show()
+
+    def _follow_picker_dim(self, dlg) -> None:
+        checked = dlg.picker.checked()
+        if not checked or checked[0] == self.viewer.mode:
+            return
+        dim, tags = checked
+        self.set_selection_mode(dim)          # (clears the view selection, which the list follows)
+        dlg.picker.set_checked(dim, tags)
+        self.viewer.set_selection(dim, tags)
 
     def _item_dialog_closed(self, dlg) -> None:
         try:

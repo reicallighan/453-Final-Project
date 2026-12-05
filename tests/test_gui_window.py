@@ -392,3 +392,65 @@ def test_split_line_unavailable_for_mesh_files(window, monkeypatch, tmp_path):
     monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *a, **k: shown.append(a[2]))
     window.add_split_line()
     assert shown and ".msh" in shown[0] and window._open_dialog is None
+
+
+def _mouse_click(window, app, xyz, ctrl=False):
+    """A real Qt press + release on the 3D view at world point ``xyz`` (goes through VTK's events)."""
+    from PySide6.QtTest import QTest
+
+    v = window.viewer
+    ren = v.plotter.renderer
+    ren.SetWorldPoint(*xyz, 1.0)
+    ren.WorldToDisplay()
+    xd, yd, _ = ren.GetDisplayPoint()
+    dpr = v.plotter.devicePixelRatioF()
+    pos = QtCore.QPoint(int(round(xd / dpr)), int(round((v.plotter.ren_win.GetSize()[1] - yd) / dpr)))
+    mods = QtCore.Qt.ControlModifier if ctrl else QtCore.Qt.NoModifier
+    QTest.mousePress(v.plotter, QtCore.Qt.LeftButton, mods, pos)
+    QTest.mouseRelease(v.plotter, QtCore.Qt.LeftButton, mods, pos)
+    app.processEvents()
+
+
+def test_mouse_clicks_select_faces_for_a_fixture(window, app):
+    """Regression: clicks never selected anything (pyvista's style swallowed the release event),
+    and the fixture / load dialogs switched the view to points when nothing was selected."""
+    p = window.project
+    p.new_shape("box", length=100, width=40, height=20)
+    window._after_model_loaded()
+    assert window.viewer.plotter.iren is not None
+    faces = {e.tag: e.centroid for e in p.entities(2)}
+    top = next(t for t, c in faces.items() if abs(c[2] - 20) < 1e-6)
+    side = next(t for t, c in faces.items() if abs(c[1] - 40) < 1e-6)        # visible in the iso view
+    window.add_fixture()
+    dlg = window._open_dialog
+    assert dlg.picker.dim_combo.currentData() == 2 and window.viewer.mode == 2
+    _mouse_click(window, app, faces[top])
+    assert window.viewer.selection == (2, [top]) and dlg.picker.checked() == (2, [top])
+    _mouse_click(window, app, faces[side], ctrl=True)
+    assert dlg.picker.checked() == (2, sorted([top, side]))
+    dlg._submit()
+    app.processEvents()
+    assert p.fixtures[-1].tags == tuple(sorted([top, side]))
+    # the load dialog also opens on faces, and "Pick on model" gets the clicked point
+    window.add_load()
+    dlg = window._open_dialog
+    assert dlg.picker.dim_combo.currentData() == 2
+    dlg.where.setCurrentIndex(dlg.where.findData("location"))
+    dlg.pick_btn.setChecked(True)
+    _mouse_click(window, app, faces[top])
+    assert np.allclose([s.value() for s in dlg.loc], faces[top], atol=0.5)       # within a pixel
+    dlg.close()
+
+
+def test_view_follows_dialog_entity_kind(window, app):
+    p = window.project
+    p.new_shape("box")
+    window._after_model_loaded()
+    window.set_selection_mode(0)
+    window.add_fixture()
+    dlg = window._open_dialog
+    assert dlg.picker.dim_combo.currentData() == 0                 # opens on what the view picks
+    dlg.kind.setCurrentIndex(dlg.kind.findData("roller"))         # rollers go on faces only
+    app.processEvents()
+    assert dlg.picker.dim_combo.currentData() == 2 and window.viewer.mode == 2
+    dlg.close()

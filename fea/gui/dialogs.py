@@ -86,6 +86,15 @@ class EntityPicker(QtWidgets.QWidget):
         else:
             self._fill()
 
+    def start_with(self, selection) -> None:
+        """Show the view's selection; with nothing selected, show the kind of entity the view is
+        picking (so a click in the view keeps working), or faces (3D) / edges (2D)."""
+        dim, tags = selection if selection else (None, [])
+        if dim not in self.dims:
+            boundary = self.project.model_dim - 1
+            dim, tags = (boundary if boundary in self.dims else self.dims[-1]), []
+        self.set_checked(dim, tags)
+
     def _fill(self) -> None:
         d = self.dim_combo.currentData()
         self.list.blockSignals(True)
@@ -218,8 +227,8 @@ class FixtureDialog(_ItemDialog):
         self._kind_changed()
         if fixture:
             self.picker.set_checked(fixture.dim, fixture.tags)
-        elif selection and selection[1]:
-            self.picker.set_checked(*selection)
+        else:
+            self.picker.start_with(selection)
         self._finish_layout(self.picker, "Click points, edges or faces in the 3D view (Ctrl+click for "
                                          "several), or tick them in the list.")
         self.layout().insertWidget(1, self.info)
@@ -349,8 +358,8 @@ class LoadDialog(_ItemDialog):
         self._where_changed()
         if load and load.location is None:
             self.picker.set_checked(load.dim, load.tags)
-        elif selection and selection[1]:
-            self.picker.set_checked(*selection)
+        elif not load:
+            self.picker.start_with(selection)
         self._finish_layout(self.picker, "Click the points, edges or faces that carry the load in the 3D "
                                          "view (Ctrl+click for several), or tick them in the list.")
         self.layout().insertWidget(1, self.info)
@@ -538,8 +547,8 @@ class SplitLineDialog(_ItemDialog):
             tags = project.split_entities(split)
             if tags:
                 self.picker.set_checked(split.dim, tags)
-        elif selection and selection[1] and selection[0] in self.picker.dims:
-            self.picker.set_checked(*selection)
+        else:
+            self.picker.start_with(selection)
         self._kind_changed()
         boundary = DIM_NAMES[project.model_dim - 1].lower() + "s"
         self._finish_layout(self.picker, f"Select the {boundary} to split: click them in the 3D view "

@@ -144,9 +144,11 @@ class ModelViewer(QtWidgets.QWidget):
         self._picker.SetTolerance(0.004)
         self._press = None
         if self.plotter.iren is not None:          # None when rendering off-screen (tests)
-            iren = self.plotter.iren.interactor
-            iren.AddObserver("LeftButtonPressEvent", self._on_press, 10.0)
-            iren.AddObserver("LeftButtonReleaseEvent", self._on_release, 10.0)
+            # pyvista's camera style swallows button-release events on the VTK interactor, so an
+            # observer there never hears a click end (pyvista issue 4976). pyvista's add_observer
+            # registers release events on the interaction style instead, where they arrive.
+            self.plotter.iren.add_observer("LeftButtonPressEvent", self._on_press)
+            self.plotter.iren.add_observer("LeftButtonReleaseEvent", self._on_release)
         if "vtkInteractionWidgets" not in vtk_guard.stubbed:   # axes marker needs VTK widgets
             try:
                 self.plotter.add_axes(color="#30343b")
@@ -262,10 +264,12 @@ class ModelViewer(QtWidgets.QWidget):
             self._highlight_actors = self._entity_overlay(dim, tags, COLOR_HIGHLIGHT, width=7, lift=3.0)
         self.plotter.render()
 
-    def _on_press(self, iren, _event) -> None:
-        self._press = iren.GetEventPosition()
+    def _on_press(self, *_args) -> None:
+        self._press = self.plotter.iren.interactor.GetEventPosition()
 
-    def _on_release(self, iren, _event) -> None:
+    def _on_release(self, *_args) -> None:
+        # the event may come from the interaction style, so read it from the interactor
+        iren = self.plotter.iren.interactor
         if self._press is None or self.project is None or not self.project.has_model:
             return
         x, y = iren.GetEventPosition()
