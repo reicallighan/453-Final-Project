@@ -161,8 +161,10 @@ def test_validation_errors(project):
         project.add_load("force", 1, [1], 0, (1, 0, 0))
     with pytest.raises(ValueError, match="non-zero vector"):
         project.add_load("force", 1, [1], 5, (0, 0, 0))
-    with pytest.raises(ValueError, match="unknown load"):
+    with pytest.raises(ValueError, match="moment acts about the z axis"):
         project.add_load("moment", 1, [1], 5, (1, 0, 0))
+    with pytest.raises(ValueError, match="unknown load"):
+        project.add_load("torque", 1, [1], 5, (0, 0, 1))
     with pytest.raises(ValueError):
         project.set_mesh_settings(MeshSettings(size=-1))
     with pytest.raises(ValueError):
@@ -461,3 +463,78 @@ def test_adaptive_refinement_keeps_refining_on_curved_part_with_hole(project, tm
     counts = [s.n_elements for s in st.steps]
     assert all(b > a for a, b in zip(counts, counts[1:])), counts   # never coarser on curved walls
     assert all(s.max_displacement > 0 for s in st.steps)
+
+
+# --------------------------------------------------------------------------- supports, moments, point loads
+def faces_at(project, axis, value):
+    return [e.tag for e in project.entities(2) if abs(e.centroid[axis] - value) < 1e-5]
+
+
+def test_roller_supports_on_box_give_uniaxial_tension(project):
+    project.new_shape("box", length=100, width=40, height=20)
+    for axis in range(3):
+        f = project.add_fixture(2, faces_at(project, axis, 0.0), kind="roller")
+        assert f.kind == "roller" and f.describe().startswith("Roller")
+    project.add_load("force", 2, faces_at(project, 0, 100.0), 8000.0, (1, 0, 0))
+    project.set_material(get_material("A36"))
+    project.generate_mesh(MeshSettings(size=10, order=1))
+    r = project.solve()
+    E, A = project.material.E, 40 * 20
+    end = np.abs(r.mesh.nodes[:, 0] - 100) < 1e-6
+    np.testing.assert_allclose(r.displacement[end, 0], 8000 * 100 / (A * E), rtol=1e-9)
+
+
+def test_fixture_kind_validation(project):
+    project.new_shape("box", length=100, width=40, height=20)
+    with pytest.raises(ValueError, match="faces"):
+        project.add_fixture(1, [1], kind="roller")                # rollers go on faces in 3D
+    with pytest.raises(ValueError, match="round hole"):
+        project.add_fixture(2, faces_at(project, 0, 0.0), kind="hinge")
+    with pytest.raises(ValueError):
+        project.add_fixture(2, faces_at(project, 0, 0.0), kind="glued")
+
+
+def test_2d_hinge_and_moment(project):
+    project.new_shape("plate_with_hole", width=100, height=50, radius=10)
+    hole = edges_at(project, centre=(50, 25))
+    f = project.add_fixture(1, hole, kind="hinge")
+    assert "Pin / hinge" in f.describe(2) and "axial" not in f.describe(2)
+    axis, centre, radius = project.hinge_geometry(1, hole)
+    np.testing.assert_allclose(axis, (0, 0, 1))
+    np.testing.assert_allclose(centre[:2], (50, 25), atol=1e-6)
+    assert radius == pytest.approx(10, rel=1e-3)
+    project.add_fixture(1, edges_at(project, x=0), "x")
+    m = project.add_load("moment", 1, edges_at(project, x=100), 5000.0, (0, 0, -1))
+    assert m.describe().startswith("Moment 5000 N·mm about -Z")
+    project.set_material(get_material("6061"))
+    project.generate_mesh(MeshSettings(size=4, order=2))
+    r = project.solve()
+    nodes = r.mesh.nodes
+    on_hole = np.abs(np.linalg.norm(nodes[:, :2] - (50, 25), axis=1) - 10) < 1e-6
+    rel = nodes[on_hole, :2] - (50, 25)
+    radial = rel / np.linalg.norm(rel, axis=1, keepdims=True)
+    u = r.displacement[on_hole]
+    assert np.abs((u * radial).sum(axis=1)).max() < 1e-9 * np.abs(r.displacement).max()
+    # moment about the pin from the reactions of the left support balances the applied -5000 N mm
+    left = np.abs(nodes[:, 0]) < 1e-6
+    mz = -((nodes[left, 1] - 25) * r.reactions[left, 0]).sum()
+    assert mz == pytest.approx(5000.0, rel=1e-6)
+
+
+@pytest.mark.filterwarnings("ignore:point load")
+def test_point_load_at_any_location(project):
+    project.new_shape("box", length=100, width=40, height=20)
+    project.add_fixture(2, faces_at(project, 0, 0.0))
+    load = project.add_point_load((60.0, 20.0, 20.0), 500.0, (0, 0, -1))
+    assert load.location == (60.0, 20.0, 20.0)
+    assert load.describe() == "Force 500 N -Z at point (60, 20, 20)"
+    project.set_material(get_material("A36"))
+    project.generate_mesh(MeshSettings(size=8, order=2))
+    r = project.solve()
+    loaded = np.flatnonzero(np.abs(r.applied).sum(axis=1) > 0)
+    assert loaded.size == 1
+    assert np.linalg.norm(r.mesh.nodes[loaded[0]] - (60, 20, 20)) < 8
+    np.testing.assert_allclose(r.applied.sum(axis=0), (0, 0, -500), atol=1e-9)
+    np.testing.assert_allclose(r.reactions.sum(axis=0), (0, 0, 500), atol=1e-6)
+    with pytest.raises(ValueError):
+        project.add_point_load((60.0, 20.0, 20.0), 500.0, (0, 0, 0))

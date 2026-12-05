@@ -186,6 +186,8 @@ class Support:
     nodes: np.ndarray
     components: tuple[int, ...]
     values: tuple[float, ...]
+    kind: str = "axes"             # "axes" (x/y/z), "roller", "hinge" or "direction"
+    description: str = ""
 
 
 @dataclass(frozen=True)
@@ -202,11 +204,14 @@ class DistributedLoad:
     """A load spread over boundary facets, stored as its consistent nodal forces."""
 
     label: str
-    kind: str                      # "traction", "pressure" or "total_force"
+    kind: str                      # "traction", "pressure", "total_force" or "moment"
     nodes: np.ndarray              # (k,) node indices that receive force
     forces: np.ndarray             # (k, ndim) nodal forces, N
     area: float                    # loaded length*thickness (2D) or area (3D), mm^2
     description: str = ""
+
+    moment: np.ndarray | None = None   # for kind "moment": the applied moment (N mm)
+    center: np.ndarray | None = None   # point the moment acts about
 
     @property
     def resultant(self) -> np.ndarray:
@@ -241,6 +246,8 @@ class LoadCase:
     point_loads: list[PointLoad] = field(default_factory=list, init=False)
     distributed_loads: list[DistributedLoad] = field(default_factory=list, init=False)
     _constraints: dict[int, float] = field(default_factory=dict, init=False, repr=False)
+    # constraints along arbitrary directions: node -> [(unit direction (ndim,), value)]
+    _skew: dict[int, list] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         mesh = self.mesh
@@ -370,6 +377,177 @@ class LoadCase:
         support = Support(label, nodes, tuple(comps), tuple(values))
         self.supports.append(support)
         return support
+
+    # ------------------------------------------------------------------ supports in any direction
+    def constrain_direction(self, where, directions, value: float = 0.0, *, kind: str = "direction",
+                            description: str = "") -> Support:
+        """Constrain the displacement component along ``directions`` (one per node, or one for all).
+
+        ``u . d = value`` at every node of ``where``. Used for rollers (face normal) and hinges
+        (radial and axial directions); any direction works, not just x / y / z.
+        """
+        nodes, label = self._resolve_nodes(where)
+        d = np.asarray(directions, dtype=float)
+        if d.ndim == 1:
+            d = np.tile(d, (nodes.size, 1))
+        if d.shape[0] != nodes.size:
+            raise ValueError(f"need one direction per node ({nodes.size}), got {d.shape[0]}")
+        if d.shape[1] == 3 and self.ndim == 2:
+            d = d[:, :2]
+        if d.shape[1] != self.ndim:
+            raise ValueError(f"directions must have {self.ndim} components")
+        norm = np.linalg.norm(d, axis=1)
+        if np.any(norm < 1e-12):
+            raise ValueError("constraint directions must be non-zero vectors")
+        d = d / norm[:, None]
+        for n, di in zip(nodes.tolist(), d):
+            self._skew.setdefault(int(n), []).append((di, float(value)))
+        support = Support(label, nodes, (), (), kind=kind, description=description or "constrained direction")
+        self.supports.append(support)
+        return support
+
+    def _facet_normals(self, group: PhysicalGroup) -> list[tuple[np.ndarray, np.ndarray]]:
+        """Per geometric entity of a boundary group: (node indices, unit normal per node).
+
+        Normals are area-weighted averages of the adjacent facets' normals (consistently
+        oriented within each entity; the sign does not matter for constraints).
+        """
+        if group.dim != self.mesh.dim - 1:
+            raise ValueError(f"group {group.label!r}: needs {'edges' if self.ndim == 2 else 'faces'} "
+                             f"(dimension {self.mesh.dim - 1}), got dimension {group.dim}")
+        blocks = self.mesh.group_elements(group)
+        if not blocks:
+            raise ValueError(f"group {group.label!r} has no boundary elements in the mesh")
+        out = []
+        for ent in np.unique(np.concatenate([b.entity_tags for b in blocks])):
+            acc = np.zeros((self.mesh.n_nodes, 3))
+            for b in blocks:
+                rows = b.entity_tags == ent
+                if not rows.any():
+                    continue
+                corners = self.mesh.nodes[b.corner_connectivity[rows]]
+                if b.etype.dim == 1:
+                    t = corners[:, 1] - corners[:, 0]
+                    n = np.column_stack([t[:, 1], -t[:, 0], np.zeros(len(t))])
+                elif corners.shape[1] == 3:
+                    n = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+                else:
+                    n = np.cross(corners[:, 2] - corners[:, 0], corners[:, 3] - corners[:, 1])
+                conn = b.connectivity[rows]
+                np.add.at(acc, conn.ravel(), np.repeat(n, conn.shape[1], axis=0))
+            nodes = np.flatnonzero(np.linalg.norm(acc, axis=1) > 0)
+            nrm = acc[nodes] / np.linalg.norm(acc[nodes], axis=1, keepdims=True)
+            out.append((nodes, nrm[:, : self.ndim]))
+        return out
+
+    def roller(self, where) -> Support:
+        """Roller / frictionless support: no motion through the face (normal direction), free to
+        slide along it. Works on faces (3D) or edges (2D) of any orientation, flat or curved."""
+        group = self.mesh.group(where)
+        all_nodes = []
+        for nodes, normals in self._facet_normals(group):
+            for n, d in zip(nodes.tolist(), normals):
+                self._skew.setdefault(int(n), []).append((d / np.linalg.norm(d), 0.0))
+            all_nodes.append(nodes)
+        nodes = np.unique(np.concatenate(all_nodes))
+        support = Support(group.label, nodes, (), (), kind="roller", description="roller (normal fixed, slides)")
+        self.supports.append(support)
+        return support
+
+    def hinge(self, where, *, axial: bool = True, axis=None, center=None) -> Support:
+        """Pin / hinge on a round hole: the hole surface cannot move sideways (radially), so the
+        part can only rotate about the hole's axis; ``axial=True`` also stops sliding along the axis.
+
+        The axis and centre are fitted to the mesh of the hole (3D: cylindrical face(s); 2D: a
+        circular edge, axis = z) unless given.
+        """
+        group = self.mesh.group(where)
+        sets = self._facet_normals(group)
+        nodes = np.unique(np.concatenate([n for n, _ in sets]))
+        pts = self.mesh.nodes[nodes]
+        if self.ndim == 3:
+            normals = np.concatenate([nr for _, nr in sets])
+            a = np.asarray(axis, dtype=float) if axis is not None else _fit_axis(normals)
+            a = a / np.linalg.norm(a)
+            c = np.asarray(center, dtype=float) if center is not None else _fit_circle_center(pts, a)
+            if axis is None and center is None:
+                a, c = _refine_cylinder(pts, a, c)
+        else:
+            a = np.array([0.0, 0.0, 1.0])
+            c = np.asarray(center, dtype=float) if center is not None else _fit_circle_center(pts, a)
+        rel = pts - c
+        radial = rel - np.outer(rel @ a, a)
+        rn = np.linalg.norm(radial, axis=1)
+        if np.any(rn < 1e-9 * max(1.0, float(rn.max()))):
+            raise ValueError(f"{group.label!r}: some nodes lie on the hinge axis; select a round hole surface")
+        radius = rn.mean()
+        if rn.std() > 0.05 * radius:
+            raise ValueError(f"{group.label!r} is not round (radius varies {rn.min():.3g}-{rn.max():.3g}); "
+                             "a pin / hinge needs a cylindrical hole face")
+        radial = radial / rn[:, None]
+        if arc_span(radial, a) < MIN_HINGE_ARC:
+            raise ValueError(f"{group.label!r} is not a round hole (it covers only "
+                             f"{np.degrees(arc_span(radial, a)):.0f} degrees of a circle); a pin / hinge "
+                             "needs the inside face of a hole")
+        for n, d in zip(nodes.tolist(), radial[:, : self.ndim]):
+            self._skew.setdefault(int(n), []).append((d, 0.0))
+        if axial and self.ndim == 3:
+            for n in nodes.tolist():
+                self._skew.setdefault(int(n), []).append((a.copy(), 0.0))
+        what = "radial" + (" + axial" if axial and self.ndim == 3 else "")
+        support = Support(group.label, nodes, (), (), kind="hinge",
+                          description=f"hinge ({what} fixed, rotates about axis {_fmt(a)} through {_fmt(c)}, "
+                                      f"radius {radius:.4g})")
+        self.supports.append(support)
+        return support
+
+    # ------------------------------------------------------------------ moments
+    def moment(self, where, moment) -> DistributedLoad:
+        """Apply a moment (N mm) to faces / edges / points as a set of nodal forces.
+
+        The forces have zero resultant and exactly the moment ``moment`` about the weighted
+        centroid of the selection (forces are proportional to the tributary area of each node,
+        times its distance from the centroid). 2D: ``moment`` is the z-component (scalar).
+        """
+        group = self.mesh.group(where) if isinstance(where, (str, int, np.integer, PhysicalGroup)) else None
+        if group is not None and group.dim == self.mesh.dim - 1 and self.mesh.group_elements(group):
+            parts = [self._integrate(b, kind="traction", value=np.eye(self.ndim)[0])
+                     for b in self.mesh.group_elements(group)]
+            nodes = np.concatenate([p[0] for p in parts])
+            wts = np.concatenate([p[1][:, 0] for p in parts])
+            uniq, inv = np.unique(nodes, return_inverse=True)
+            w = np.zeros(uniq.size)
+            np.add.at(w, inv, wts)
+            nodes, label = uniq, group.label
+        else:
+            nodes, label = self._resolve_nodes(where)
+            w = np.ones(nodes.size)
+        x = self.mesh.nodes[nodes]
+        c = (w[:, None] * x).sum(axis=0) / w.sum()
+        r = x - c
+        if self.ndim == 2:
+            mz = float(np.asarray(moment, dtype=float).ravel()[-1])
+            J = float((w * (r[:, 0] ** 2 + r[:, 1] ** 2)).sum())
+            if J <= 0:
+                raise ValueError("a moment needs at least two separate points to act on")
+            forces = (w * mz / J)[:, None] * np.column_stack([-r[:, 1], r[:, 0]])
+            M = np.array([mz])
+        else:
+            M = np.asarray(moment, dtype=float).ravel()
+            if M.size != 3:
+                raise ValueError("a 3D moment needs 3 components")
+            I = (w[:, None, None] * ((r ** 2).sum(axis=1)[:, None, None] * np.eye(3)
+                                     - r[:, :, None] * r[:, None, :])).sum(axis=0)
+            A, *_ = np.linalg.lstsq(I, M, rcond=1e-10)
+            forces = w[:, None] * np.cross(A, r)
+            achieved = np.cross(r, forces).sum(axis=0)
+            if np.linalg.norm(achieved - M) > 1e-6 * max(np.linalg.norm(M), 1e-30):
+                raise ValueError(f"{label!r}: this selection cannot carry a moment about that axis "
+                                 "(e.g. a straight edge cannot take a moment about its own line)")
+        load = DistributedLoad(label, "moment", nodes, forces, float(w.sum()),
+                               f"moment {_fmt(M)} N mm about {_fmt(c[: self.ndim])}", moment=M, center=c)
+        self.distributed_loads.append(load)
+        return load
 
     # ------------------------------------------------------------------ point loads
     def point_load(self, force: Sequence[float], *, group=None, at: Sequence[float] | None = None,
@@ -622,10 +800,75 @@ class LoadCase:
         return dofs[order], vals[order]
 
     def free_dofs(self) -> np.ndarray:
-        """Sorted unconstrained dof indices."""
+        """Sorted unconstrained dof indices (x/y/z supports only; see :meth:`constrained_node_mask`)."""
         mask = np.ones(self.n_dofs, dtype=bool)
         mask[self.constrained_dofs()[0]] = False
         return np.flatnonzero(mask)
+
+    def constrained_node_mask(self) -> np.ndarray:
+        """True for every node with any support (x/y/z or along a direction)."""
+        mask = np.zeros(self.mesh.n_nodes, dtype=bool)
+        if self._constraints:
+            mask[np.fromiter(self._constraints, dtype=np.int64) // self.ndim] = True
+        if self._skew:
+            mask[np.fromiter(self._skew, dtype=np.int64)] = True
+        return mask
+
+    def _system(self):
+        """Constraint system in local node frames.
+
+        Returns ``(T, fixed, values)``: u = T @ u_local, and the local dofs ``fixed`` take the
+        prescribed ``values``. Nodes with only x/y/z supports keep the global frame (T block =
+        identity); a node with constraints along other directions gets an orthonormal frame whose
+        first axes span those directions, so the constraints become ordinary fixed dofs.
+        T is None when no node needs a rotated frame.
+        """
+        nd = self.ndim
+        if not self._skew:
+            fixed, values = self.constrained_dofs()
+            return None, fixed, values
+        per_node: dict[int, list] = {}
+        for dof, val in self._constraints.items():
+            per_node.setdefault(dof // nd, []).append((np.eye(nd)[dof % nd], val))
+        for n, lst in self._skew.items():
+            per_node.setdefault(n, []).extend(lst)
+        rows, cols, vals_T = [], [], []
+        fixed, values = [], []
+        rotated = set()
+        for n in sorted(per_node):
+            lst = per_node[n]
+            D = np.array([d for d, _ in lst])
+            v = np.array([val for _, val in lst])
+            if n not in self._skew:                     # x/y/z only: global frame
+                for d, val in lst:
+                    fixed.append(n * nd + int(np.argmax(np.abs(d))))
+                    values.append(val)
+                continue
+            _, sv, Vt = np.linalg.svd(D)
+            rank = int((sv > 1e-8 * sv[0]).sum())
+            B = Vt.T                                     # columns: orthonormal frame, first `rank` span D
+            u1, *_ = np.linalg.lstsq(D @ B[:, :rank], v, rcond=None)
+            if np.linalg.norm(D @ B[:, :rank] @ u1 - v) > 1e-9 * (1.0 + np.abs(v).max()):
+                raise ValueError(f"node {n}: its supports contradict each other (different prescribed "
+                                 "displacements along the same direction)")
+            rotated.add(n)
+            for i in range(nd):
+                for j in range(nd):
+                    rows.append(n * nd + i)
+                    cols.append(n * nd + j)
+                    vals_T.append(B[i, j])
+            for k in range(rank):
+                fixed.append(n * nd + k)
+                values.append(u1[k])
+        ident = np.array([i for i in range(self.n_dofs) if i // nd not in rotated], dtype=np.int64)
+        import scipy.sparse as sp
+
+        T = sp.coo_matrix((np.concatenate([np.array(vals_T), np.ones(ident.size)]),
+                           (np.concatenate([np.array(rows, dtype=np.int64), ident]),
+                            np.concatenate([np.array(cols, dtype=np.int64), ident]))),
+                          shape=(self.n_dofs, self.n_dofs)).tocsr()
+        order = np.argsort(fixed)
+        return T, np.asarray(fixed, dtype=np.int64)[order], np.asarray(values, dtype=float)[order]
 
     def reduce(self, K, F: np.ndarray | None = None):
         """Partition ``K u = F`` and eliminate the constrained dofs.
@@ -634,7 +877,7 @@ class LoadCase:
         the right-hand side). ``K`` may be a dense array or a scipy.sparse matrix;
         ``F`` defaults to :meth:`load_vector`. Solve ``K_ff u_f = F_f`` and call :meth:`expand`.
         """
-        if not self._constraints:
+        if not self._constraints and not self._skew:
             raise ValueError(
                 "no supports defined: the structure can move as a rigid body (singular K). "
                 "Use fix(...) on at least one group."
@@ -645,8 +888,16 @@ class LoadCase:
                 f"K must be {self.n_dofs}x{self.n_dofs} and F length {self.n_dofs}; "
                 f"got K {K.shape}, F {F.shape}"
             )
-        free = self.free_dofs()
-        fixed, values = self.constrained_dofs()
+        T, fixed, values = self._system()
+        self._T = T
+        if T is not None:                      # supports along other directions: local node frames
+            import scipy.sparse as sp
+
+            K = (T.T @ sp.csr_matrix(K) @ T).tocsr()
+            F = T.T @ F
+        mask = np.ones(self.n_dofs, dtype=bool)
+        mask[fixed] = False
+        free = np.flatnonzero(mask)
         if hasattr(K, "tocsr"):
             K = K.tocsr()
             K_f = K[free]
@@ -661,23 +912,23 @@ class LoadCase:
 
     def expand(self, u_free: np.ndarray) -> np.ndarray:
         """Full displacement vector from the free-dof solution (prescribed values filled in)."""
-        free = self.free_dofs()
+        T, fixed, values = self._system()
+        mask = np.ones(self.n_dofs, dtype=bool)
+        mask[fixed] = False
+        free = np.flatnonzero(mask)
         u_free = np.asarray(u_free, dtype=float).ravel()
         if u_free.size != free.size:
             raise ValueError(f"expected {free.size} free-dof values, got {u_free.size}")
         u = np.zeros(self.n_dofs)
         u[free] = u_free
-        fixed, values = self.constrained_dofs()
         u[fixed] = values
-        return u
+        return u if T is None else np.asarray(T @ u).ravel()
 
     def reactions(self, K, u: np.ndarray) -> np.ndarray:
         """Support reactions ``(n_nodes, ndim)``: ``K u - F`` at constrained dofs, zero elsewhere."""
-        r = np.asarray(K @ np.asarray(u, dtype=float)).ravel() - self.load_vector()
-        out = np.zeros(self.n_dofs)
-        fixed, _ = self.constrained_dofs()
-        out[fixed] = r[fixed]
-        return out.reshape(-1, self.ndim)
+        r = (np.asarray(K @ np.asarray(u, dtype=float)).ravel() - self.load_vector()).reshape(-1, self.ndim)
+        r[~self.constrained_node_mask()] = 0.0
+        return r
 
     # ------------------------------------------------------------------ reporting
     def summary(self) -> str:
@@ -690,12 +941,12 @@ class LoadCase:
 
         lines = [f"LoadCase {self.name!r}: {self.ndim}D, {self.mesh.n_nodes} nodes, {self.n_dofs} dofs"
                  + (f", thickness {self.thickness:g}" if self.ndim == 2 else "")]
-        fixed, _ = self.constrained_dofs()
+        _, fixed, _ = self._system()
         lines.append(f"  supports ({fixed.size} constrained dofs):")
         for s in self.supports:
             what = ", ".join(
                 f"u{axes[c]}={v:g}" for c, v in zip(s.components, s.values)
-            )
+            ) if s.kind == "axes" else s.description
             lines.append(f"    {s.label:<20} {s.nodes.size:6d} nodes   {what}")
         if not self.supports:
             lines.append("    none  (warning: K will be singular)")
@@ -706,15 +957,106 @@ class LoadCase:
             lines.append("    none")
         lines.append("  distributed loads:")
         for d in self.distributed_loads:
+            extra = "" if d.moment is None else f"; moment check {vec(self.moment_of(d))} N mm"
             lines.append(
                 f"    {d.label:<20} {d.description}; loaded area {d.area:.6g} mm^2; "
-                f"{d.nodes.size} nodes; resultant {vec(d.resultant)} N"
+                f"{d.nodes.size} nodes; resultant {vec(d.resultant)} N{extra}"
             )
         if not self.distributed_loads:
             lines.append("    none")
         lines.append(f"  total applied force {vec(self.nodal_forces().sum(axis=0))} N")
         return "\n".join(lines)
 
+    def moment_of(self, load: DistributedLoad) -> np.ndarray:
+        """Moment (N mm) of a load's nodal forces about its centre (z only in 2D)."""
+        center = load.center if load.center is not None else self.mesh.nodes[load.nodes].mean(axis=0)
+        r = self.mesh.nodes[load.nodes] - center
+        f = np.zeros((load.nodes.size, 3))
+        f[:, : self.ndim] = load.forces
+        m = np.cross(r, f).sum(axis=0)
+        return m[2:] if self.ndim == 2 else m
+
     def __repr__(self) -> str:
         return (f"LoadCase({self.name!r}, ndim={self.ndim}, supports={len(self.supports)}, "
                 f"point_loads={len(self.point_loads)}, distributed_loads={len(self.distributed_loads)})")
+
+
+MIN_HINGE_ARC = np.radians(90.0)   # a pin needs at least a quarter of a hole (half holes are common in CAD)
+
+
+def arc_span(radial: np.ndarray, axis: np.ndarray) -> float:
+    """Angle (radians) of the circle covered by unit radial vectors around ``axis``.
+
+    A flat face can be fitted by a cylinder of huge radius; it then covers only a tiny arc.
+    """
+    axis = np.asarray(axis, dtype=float)
+    axis = axis / np.linalg.norm(axis)
+    e1 = np.cross(axis, [1.0, 0.0, 0.0] if abs(axis[0]) < 0.9 else [0.0, 1.0, 0.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(axis, e1)
+    r = np.zeros((len(radial), 3))
+    r[:, : radial.shape[1]] = radial
+    ang = np.sort(np.arctan2(r @ e2, r @ e1))
+    if ang.size < 2:
+        return 0.0
+    gaps = np.diff(np.concatenate([ang, [ang[0] + 2 * np.pi]]))
+    return float(2 * np.pi - gaps.max())
+
+
+def _fit_axis(normals: np.ndarray) -> np.ndarray:
+    """Axis of a cylinder from its surface normals (all perpendicular to the axis)."""
+    n = np.asarray(normals, dtype=float)
+    _, _, Vt = np.linalg.svd(n - 0.0, full_matrices=False)
+    return Vt[-1] / np.linalg.norm(Vt[-1])
+
+
+def _fit_circle_center(points: np.ndarray, axis: np.ndarray) -> np.ndarray:
+    """Centre of the circle through ``points`` projected on the plane normal to ``axis``
+    (algebraic least-squares fit), placed at the mean axial position."""
+    p = np.asarray(points, dtype=float)
+    a = np.asarray(axis, dtype=float) / np.linalg.norm(axis)
+    e1 = np.cross(a, [1.0, 0.0, 0.0])
+    if np.linalg.norm(e1) < 0.1:
+        e1 = np.cross(a, [0.0, 1.0, 0.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(a, e1)
+    q = p - p.mean(axis=0)
+    x, y = q @ e1, q @ e2
+    A = np.column_stack([x, y, np.ones_like(x)])
+    sol, *_ = np.linalg.lstsq(A, x ** 2 + y ** 2, rcond=None)
+    cx, cy = sol[0] / 2, sol[1] / 2
+    return p.mean(axis=0) + cx * e1 + cy * e2
+
+
+def _refine_cylinder(points: np.ndarray, axis: np.ndarray, center: np.ndarray):
+    """Least-squares cylinder through ``points`` (axis direction, axis point, radius), started
+    from an estimate. Mesh nodes of a hole lie on the true surface, so this recovers the axis
+    far more accurately than averaged facet normals."""
+    from scipy.optimize import least_squares
+
+    p = np.asarray(points, dtype=float)
+    a0 = np.asarray(axis, dtype=float) / np.linalg.norm(axis)
+    e1 = np.cross(a0, [1.0, 0.0, 0.0])
+    if np.linalg.norm(e1) < 0.1:
+        e1 = np.cross(a0, [0.0, 1.0, 0.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(a0, e1)
+    c0 = np.asarray(center, dtype=float)
+    r0 = float(np.linalg.norm((p - c0) - np.outer((p - c0) @ a0, a0), axis=1).mean())
+
+    def geometry(x):
+        a = a0 + x[0] * e1 + x[1] * e2
+        a = a / np.linalg.norm(a)
+        c = c0 + x[2] * e1 + x[3] * e2
+        return a, c
+
+    def residual(x):
+        a, c = geometry(x)
+        rel = p - c
+        return np.linalg.norm(rel - np.outer(rel @ a, a), axis=1) - x[4]
+
+    sol = least_squares(residual, np.array([0.0, 0.0, 0.0, 0.0, r0]), x_scale="jac")
+    a, c = geometry(sol.x)
+    if a @ a0 < 0:
+        a = -a
+    return a, c

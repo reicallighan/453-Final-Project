@@ -423,10 +423,10 @@ def solve_static(load_case: LoadCase, material: Material, *, plane: str = "stres
             raise SolverError(f"the part is not held well enough: it can still slide or rotate as a rigid "
                               f"body (solve residual {rel:.1e}). Add fixtures.")
     # reactions = K u - F at the supports (F includes body-force/thermal parts there too)
-    fixed, _ = lc.constrained_dofs()
-    reactions = np.zeros(n_dofs)
-    reactions[fixed] = (K @ u - F)[fixed]
-    reactions = reactions.reshape(-1, ndim)
+    # (supports may act along any direction, so take whole nodes: at an unconstrained
+    # node K u - F is zero anyway)
+    reactions = (K @ u - F).reshape(-1, ndim)
+    reactions[~lc.constrained_node_mask()] = 0.0
     applied = F.reshape(-1, ndim)
 
     # ---- recover strains (eq. 2) and stresses (eq. 4, Form A) per element
@@ -496,7 +496,7 @@ def _equilibrium_checks(res: StaticResult, D, sig0, b, thick) -> dict:
     glob = float(np.linalg.norm(res.reactions.sum(axis=0) + res.applied.sum(axis=0)) / Fscale)
     # (a) every free node: internal force K u equals the external force
     r = res.K @ u - F
-    free = lc.free_dofs()
+    free = np.flatnonzero(np.repeat(~lc.constrained_node_mask(), ndim))   # dofs of unsupported nodes
     nodal = float(np.abs(r[free]).max() / max(np.abs(F).max(), np.abs(res.reactions).max(), 1e-300)) if free.size else 0.0
     # (b) every element: its internal nodal forces f_e = integral B^T sig dV balance
     worst_f = worst_m = 0.0

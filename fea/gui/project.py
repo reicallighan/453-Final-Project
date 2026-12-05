@@ -93,17 +93,33 @@ class EntityInfo:
 
 @dataclass(frozen=True)
 class Fixture:
-    """A support on geometric entities: the listed displacement components are zero."""
+    """A support on geometric entities.
+
+    kind "fixed":  the listed displacement components are zero (all = clamped; on points or
+                   edges this acts as a pin: translation fixed, free to rotate).
+    kind "roller": roller / frictionless - no motion through the face (normal direction),
+                   free to slide along it (faces in 3D, edges in 2D; any orientation, flat or curved).
+    kind "hinge":  pin / hinge on a round hole - no sideways (radial) motion, free to rotate about
+                   the hole's axis; ``axial`` also stops sliding along the axis (3D).
+    """
 
     name: str
     dim: int
     tags: tuple[int, ...]
-    components: str = "xyz"     # any of "x", "y", "z"; all of them = fully fixed
+    components: str = "xyz"     # kind "fixed": any of "x", "y", "z"
+    kind: str = "fixed"
+    axial: bool = True          # kind "hinge" (3D): also fix sliding along the axis
 
     def describe(self, ndim: int = 3) -> str:
+        where = _entities_text(self.dim, self.tags)
+        if self.kind == "roller":
+            return f"Roller (slides, no motion through) on {where}"
+        if self.kind == "hinge":
+            extra = ", no axial slide" if self.axial and ndim == 3 else ""
+            return f"Pin / hinge (rotates about hole axis{extra}) on {where}"
         comps = "".join(c for c in self.components if c in "xyz"[:ndim])
         kind = "Fixed" if len(comps) == ndim else "Fixed " + ", ".join(comps.upper())
-        return f"{kind} on {_entities_text(self.dim, self.tags)}"
+        return f"{kind} on {where}"
 
 
 @dataclass(frozen=True)
@@ -116,6 +132,10 @@ class Load:
     magnitude, so the total is magnitude x number of entities.
     kind "pressure": MPa normal to the surface, positive pushes into the body.
     kind "traction": MPa (force per area) along ``direction``.
+    kind "moment": N mm about the axis ``direction`` (right-hand rule), applied to the selected
+    faces / edges / points as forces with zero resultant about their centroid.
+    ``location`` (force only): apply the force at the mesh node nearest to this point
+    (any point on the part) instead of on entities.
     """
 
     name: str
@@ -125,6 +145,7 @@ class Load:
     magnitude: float
     direction: tuple[float, float, float] | None = None
     distribution: str = "total"      # forces only: "total" or "per_item"
+    location: tuple[float, float, float] | None = None
 
     @property
     def per_item(self) -> bool:
@@ -144,10 +165,15 @@ class Load:
 
     @property
     def unit(self) -> str:
-        return "N" if self.kind == "force" else "MPa"
+        return {"force": "N", "moment": "N·mm"}.get(self.kind, "MPa")
 
     def describe(self) -> str:
+        if self.location is not None:
+            at = ", ".join(f"{v:.4g}" for v in self.location)
+            return f"Force {self.magnitude:g} N {_direction_text(self.direction)} at point ({at})"
         where = _entities_text(self.dim, self.tags)
+        if self.kind == "moment":
+            return f"Moment {self.magnitude:g} N·mm about {_direction_text(self.direction)} on {where}"
         if self.kind == "pressure":
             return f"Pressure {self.magnitude:g} MPa on {where}"
         text = f"{self.kind.capitalize()} {self.magnitude:g} {self.unit} {_direction_text(self.direction)}"
@@ -501,8 +527,12 @@ class Project:
         boundary = self.model_dim - 1
         if what == "fixture":
             return list(range(0, self.model_dim))
+        if what in ("roller", "hinge"):
+            return [boundary]
         if what == "force":
             return [0, boundary]
+        if what == "moment":
+            return list(range(0, self.model_dim))
         if what in ("pressure", "traction"):
             return [boundary]
         raise ValueError(what)
@@ -529,7 +559,18 @@ class Project:
         self._counter[kind] += 1
         return f"{prefix}-{self._counter[kind]}"
 
-    def make_fixture(self, dim: int, tags, components: str = "xyz", name: str | None = None) -> Fixture:
+    def make_fixture(self, dim: int, tags, components: str = "xyz", name: str | None = None,
+                     kind: str = "fixed", axial: bool = True) -> Fixture:
+        kind = kind.lower()
+        if kind not in ("fixed", "roller", "hinge"):
+            raise ValueError(f"unknown fixture type {kind!r}")
+        if kind in ("roller", "hinge"):
+            what = "roller" if kind == "roller" else "pin / hinge"
+            tags = self._check_entities(dim, tags, self.allowed_dims(kind), what)
+            if kind == "hinge":
+                self.hinge_geometry(dim, tags)            # raises if the selection is not round
+            return Fixture(name or self._next_name("fixture", "Fixture"), dim, tags, "xyz"[: self.ndim],
+                           kind, bool(axial))
         tags = self._check_entities(dim, tags, self.allowed_dims("fixture"), "fixture")
         comps = "".join(c for c in "xyz" if c in components.lower())
         if self.ndim == 2:
@@ -540,29 +581,63 @@ class Project:
             raise ValueError("choose at least one direction to fix")
         return Fixture(name or self._next_name("fixture", "Fixture"), dim, tags, comps)
 
-    def add_fixture(self, dim: int, tags, components: str = "xyz", name: str | None = None) -> Fixture:
-        """Fix the listed displacement components on entities (all = clamped)."""
-        f = self.make_fixture(dim, tags, components, name)
+    def add_fixture(self, dim: int, tags, components: str = "xyz", name: str | None = None,
+                    kind: str = "fixed", axial: bool = True) -> Fixture:
+        """Add a support: ``kind`` "fixed" (listed components zero; all = clamped), "roller"
+        (no motion through the face, slides along it) or "hinge" (round hole: rotates about its
+        axis; ``axial`` also stops axial sliding)."""
+        f = self.make_fixture(dim, tags, components, name, kind, axial)
         self.fixtures.append(f)
         self._changed()
         return f
 
     def make_load(self, kind: str, dim: int, tags, magnitude: float,
-                  direction=None, name: str | None = None, distribution: str = "total") -> Load:
+                  direction=None, name: str | None = None, distribution: str = "total",
+                  location=None) -> Load:
         kind = kind.lower()
-        if kind not in ("force", "pressure", "traction"):
+        if kind not in ("force", "pressure", "traction", "moment"):
             raise ValueError(f"unknown load type {kind!r}")
+        if location is not None:
+            if kind != "force":
+                raise ValueError("only a force can be applied at a point location")
+            loc = np.zeros(3)
+            loc[: len(location)] = np.asarray(location, dtype=float)[:3]
+            lo, hi = self.bounding_box()
+            pad = 0.05 * self.size
+            if np.any(loc < lo - pad) or np.any(loc > hi + pad):
+                raise ValueError(f"the point ({', '.join(f'{v:.4g}' for v in loc)}) is outside the part")
+            magnitude, direction = self._load_direction("force", magnitude, direction)
+            return Load(name or self._next_name("load", "Load"), "force", -1, (), magnitude, direction,
+                        "total", tuple(float(v) for v in loc))
         distribution = distribution.lower().replace(" ", "_").replace("-", "_")
         if distribution not in ("total", "per_item"):
             raise ValueError("distribution must be 'total' or 'per_item'")
         if kind != "force":
             distribution = "total"
         tags = self._check_entities(dim, tags, self.allowed_dims(kind), f"{kind} load")
+        magnitude, direction = self._load_direction(kind, magnitude, direction)
+        return Load(name or self._next_name("load", "Load"), kind, dim, tags, magnitude, direction,
+                    distribution)
+
+    def _load_direction(self, kind: str, magnitude: float, direction):
+        """Validated (magnitude, unit direction) of a load; forces keep a positive magnitude."""
         magnitude = float(magnitude)
         if not math.isfinite(magnitude) or magnitude == 0.0:
             raise ValueError("the load magnitude must be a non-zero number")
         if kind == "pressure":
             direction = None
+        elif kind == "moment" and self.ndim == 2:
+            # 2D: moments act about z; the sign of a given z direction (or of the magnitude)
+            # sets counter-clockwise (+) or clockwise (-)
+            sign = 1.0
+            if direction is not None:
+                d = np.asarray(direction, dtype=float).ravel()
+                if d.size < 3 or abs(d[2]) < 1e-12 or np.linalg.norm(d[:2]) > 1e-9:
+                    raise ValueError("in a 2D model a moment acts about the z axis (+Z or -Z)")
+                sign = float(np.sign(d[2]))
+            magnitude *= sign                       # stored as |M| about +Z or -Z, like forces
+            direction = (0.0, 0.0, 1.0 if magnitude > 0 else -1.0)
+            magnitude = abs(magnitude)
         else:
             if direction is None:
                 raise ValueError("choose a direction for the load")
@@ -576,10 +651,9 @@ class Project:
             if not np.isfinite(n) or n == 0:
                 raise ValueError("the load direction must be a non-zero vector")
             direction = tuple(float(x) for x in d / n)
-            if kind == "force" and magnitude < 0:
+            if kind in ("force", "moment") and magnitude < 0:
                 magnitude, direction = -magnitude, tuple(-x for x in direction)
-        return Load(name or self._next_name("load", "Load"), kind, dim, tags, magnitude, direction,
-                    distribution)
+        return magnitude, direction
 
     def add_load(self, kind: str, dim: int, tags, magnitude: float, direction=None,
                  name: str | None = None, distribution: str = "total") -> Load:
@@ -589,6 +663,13 @@ class Project:
         ``"per_item"`` (each selected point/edge/face gets the full magnitude).
         """
         load = self.make_load(kind, dim, tags, magnitude, direction, name, distribution)
+        self.loads.append(load)
+        self._changed()
+        return load
+
+    def add_point_load(self, location, magnitude: float, direction, name: str | None = None) -> Load:
+        """Force (N) at any point of the part (applied at the nearest mesh node)."""
+        load = self.make_load("force", -1, (), magnitude, direction, name, location=location)
         self.loads.append(load)
         self._changed()
         return load
@@ -924,6 +1005,48 @@ class Project:
             self.mesh_repair_note = (f"{sum(len(v) for v in left.values())} element(s) are still inverted - "
                                      "try a different element size")
 
+    def hinge_geometry(self, dim: int, tags) -> tuple[np.ndarray, np.ndarray, float]:
+        """Axis, centre and radius of a round hole (cylindrical faces in 3D, circular edges in 2D),
+        fitted to the current mesh or preview tessellation. Raises ValueError if not round."""
+        from ..boundary_conditions import (MIN_HINGE_ARC, _fit_axis, _fit_circle_center, _refine_cylinder,
+                                           arc_span)
+
+        gmsh = self._gmsh
+        pts, normals = [], []
+        for t in tags:
+            ntags, xyz, _ = gmsh.model.mesh.getNodes(dim, int(t), includeBoundary=True)
+            pts.append(np.asarray(xyz, dtype=float).reshape(-1, 3))
+            if self.model_dim == 3:
+                types, _, enodes = gmsh.model.mesh.getElements(dim, int(t))
+                lookup = {int(n): i for i, n in enumerate(gmsh.model.mesh.getNodes()[0])}
+                allxyz = gmsh.model.mesh.getNodes()[1].reshape(-1, 3)
+                for typ, en in zip(types, enodes):
+                    _, _, _, nn, _, nc = gmsh.model.mesh.getElementProperties(int(typ))
+                    c = np.array([[lookup[int(k)] for k in row[:nc]]
+                                  for row in np.asarray(en, dtype=np.int64).reshape(-1, nn)])
+                    x = allxyz[c]
+                    normals.append(np.cross(x[:, 1] - x[:, 0], x[:, 2] - x[:, 0]))
+        pts = np.unique(np.concatenate(pts), axis=0) if pts else np.zeros((0, 3))
+        if len(pts) < 4:
+            raise ValueError("the pin / hinge selection is too small; select the inside face of a round hole")
+        if self.model_dim == 3:
+            n = np.concatenate(normals)
+            n = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-300)
+            axis = _fit_axis(n)
+            center = _fit_circle_center(pts, axis)
+            axis, center = _refine_cylinder(pts, axis, center)
+        else:
+            axis = np.array([0.0, 0.0, 1.0])
+            center = _fit_circle_center(pts, axis)
+        rel = pts - center
+        rad = np.linalg.norm(rel - np.outer(rel @ axis, axis), axis=1)
+        radius = float(rad.mean())
+        radial = (rel - np.outer(rel @ axis, axis)) / np.maximum(rad, 1e-300)[:, None]
+        if radius <= 0 or rad.std() > 0.05 * radius or arc_span(radial, axis) < MIN_HINGE_ARC:
+            raise ValueError("a pin / hinge needs a round hole: select the cylindrical inside face(s) of a "
+                             "hole (2D: its circular edge)")
+        return axis, center, radius
+
     def _sync_groups(self) -> None:
         """(Re)create the physical groups for the domain, fixtures and loads."""
         gmsh = self._gmsh
@@ -942,6 +1065,8 @@ class Project:
         for i, f in enumerate(self.fixtures):
             add(f.dim, f.tags, f"{_FEA_GROUP_PREFIX}fixture_{i}")
         for i, ld in enumerate(self.loads):
+            if ld.location is not None:
+                continue
             add(ld.dim, ld.tags, f"{_FEA_GROUP_PREFIX}load_{i}")
             if ld.per_item and ld.dim > 0:          # one group per entity: each gets the full force
                 for t in ld.tags:
@@ -955,10 +1080,21 @@ class Project:
         self.mesh = from_gmsh_model()
         lc = LoadCase(self.mesh, thickness=self.thickness if self.ndim == 2 else 1.0, name=self.name)
         for i, f in enumerate(self.fixtures):
-            lc.fix(f"{_FEA_GROUP_PREFIX}fixture_{i}", f.components[: 3])
+            group = f"{_FEA_GROUP_PREFIX}fixture_{i}"
+            if f.kind == "roller":
+                lc.roller(group)
+            elif f.kind == "hinge":
+                lc.hinge(group, axial=f.axial)
+            else:
+                lc.fix(group, f.components[: 3])
         for i, ld in enumerate(self.loads):
             group = f"{_FEA_GROUP_PREFIX}load_{i}"
-            if ld.kind == "pressure":
+            if ld.location is not None:
+                lc.point_load(ld.vector(self.ndim), at=ld.location[: self.ndim])
+            elif ld.kind == "moment":
+                vec = ld.vector(3)
+                lc.moment(group, vec[2] if self.ndim == 2 else vec)
+            elif ld.kind == "pressure":
                 lc.distributed_load(group, pressure=ld.magnitude)
             elif ld.kind == "traction":
                 lc.distributed_load(group, traction=ld.vector(self.ndim))

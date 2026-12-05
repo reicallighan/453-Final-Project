@@ -1,5 +1,6 @@
 """Smoke tests of the Qt main window (rendered in a hidden window)."""
 
+import numpy as np
 import pytest
 
 pytest.importorskip("PySide6")
@@ -229,3 +230,107 @@ def test_convergence_button(window, app, monkeypatch):
                      for i in range(window.tree.topLevelItemCount())
                      for j in range(window.tree.topLevelItem(i).childCount()))
     assert "meshes" in tree and "refinement" in tree
+
+
+def test_fixture_dialog_kinds(window, app):
+    p = window.project
+    p.new_shape("box", length=100, width=40, height=20)
+    window._after_model_loaded()
+    left = [e.tag for e in p.entities(2) if abs(e.centroid[0]) < 1e-5]
+    window.add_fixture()
+    dlg = window._open_dialog
+    dlg.kind.setCurrentIndex(dlg.kind.findData("roller"))
+    assert dlg.picker.dims == [2] and not dlg.axial.isVisibleTo(dlg)
+    dlg.picker.set_checked(2, left)
+    dlg._submit()
+    app.processEvents()
+    assert p.fixtures[-1].kind == "roller"
+    window.add_fixture()
+    dlg = window._open_dialog
+    dlg.kind.setCurrentIndex(dlg.kind.findData("hinge"))
+    assert dlg.axial.isVisibleTo(dlg)
+    dlg.picker.set_checked(2, left)                               # a flat face is not a hole
+    dlg._submit()
+    assert "round hole" in dlg.error.text()
+    dlg.close()
+
+
+def test_load_dialog_point_on_model(window, app):
+    p = window.project
+    p.new_shape("box", length=100, width=40, height=20)
+    window._after_model_loaded()
+    window.add_load()
+    dlg = window._open_dialog
+    dlg.where.setCurrentIndex(dlg.where.findData("location"))
+    assert dlg.form.isRowVisible(dlg.loc_widget) and not dlg.picker.isVisibleTo(dlg)
+    dlg.pick_btn.setChecked(True)                                 # "Pick on model" -> view picks points
+    assert window.viewer.location_mode
+    window.viewer.locationPicked.emit(60.0, 20.0, 20.0)           # as a click on the part does
+    assert [s.value() for s in dlg.loc] == [60.0, 20.0, 20.0]
+    assert not dlg.pick_btn.isChecked() and not window.viewer.location_mode
+    dlg.direction.setCurrentIndex(dlg.direction.findText("-Z"))
+    dlg.magnitude.setValue(500)
+    dlg._submit()
+    app.processEvents()
+    assert p.loads[-1].location == (60.0, 20.0, 20.0) and p.loads[-1].direction == (0.0, 0.0, -1.0)
+    # a moment load defaults to faces
+    window.add_load()
+    dlg = window._open_dialog
+    dlg.kind.setCurrentIndex(dlg.kind.findData("moment"))
+    assert dlg.picker.dim_combo.currentData() == 2
+    dlg.close()
+    app.processEvents()
+    assert not window.viewer.location_mode
+
+
+def test_result_colors_minmax_and_graph(window, app, monkeypatch):
+    import fea.gui.main_window as mw
+    from fea.gui.dialogs import GraphDialog
+    from fea.gui.viewer import result_style
+
+    monkeypatch.setattr(mw.SolveDialog, "exec", lambda self: True)
+    p = window.project
+    p.new_shape("rectangle", width=100, height=20)
+    window._after_model_loaded()
+    p.add_fixture(1, [e.tag for e in p.entities(1) if abs(e.centroid[0]) < 1e-5])
+    p.add_load("force", 1, [e.tag for e in p.entities(1) if abs(e.centroid[0] - 100) < 1e-5], 100, (0, -1, 0))
+    p.set_material(get_material("6061"))
+    p.generate_mesh(MeshSettings(size=4, order=2))
+    window.refresh(redraw=True)
+    window.solve()
+    app.processEvents()
+    actors = window.viewer.plotter.actors
+    assert window.colors_combo.currentData() == "solidworks"
+    assert {"minmax-labels", "minmax-points", "minmax_text"} <= set(actors)
+    window.minmax_box.setChecked(False)
+    app.processEvents()
+    assert not {"minmax-labels", "minmax-points", "minmax_text"} & set(window.viewer.plotter.actors)
+    window.colors_combo.setCurrentIndex(window.colors_combo.findData("accessible"))
+    app.processEvents()
+    assert window.viewer.plotter.scalar_bars
+    window.minmax_box.setChecked(True)
+    app.processEvents()
+    assert "minmax-labels" in window.viewer.plotter.actors
+    window.view_btn.click()                                        # back to the model view
+    app.processEvents()
+    assert not window.showing_results
+    assert not {"minmax-labels", "minmax-points", "minmax_text"} & set(window.viewer.plotter.actors)
+    window.view_btn.click()
+
+    vm = p.result.field("von Mises stress")
+    cmap, (lo, hi) = result_style("von Mises stress", vm, "solidworks")
+    assert (lo, hi) == (vm.min(), vm.max())
+    low, high = cmap(0.0), cmap(1.0)
+    assert low[2] > 0.9 > low[0] and high[0] > 0.9 > high[2]     # blue (low) to red (high)
+    fos = p.result.field("Factor of safety")
+    cmap, _ = result_style("Factor of safety", fos, "solidworks")
+    assert cmap(0.0)[0] > 0.9 > cmap(0.0)[2]                      # low safety = red
+
+    g = GraphDialog(p.result, window)                             # cantilever deflection curve
+    assert g.quantity.currentText() == "Displacement Y" and g.axis.currentText() == "along X"
+    pos, val = g.curve()
+    assert np.all(np.diff(pos) > 0) and np.all(np.diff(val) <= 1e-12)
+    assert val[-1] == pytest.approx(p.result.displacement[:, 1].min(), rel=1e-9)
+    g.stat.setCurrentIndex(g.stat.findData("mean"))
+    assert g.curve()[1].size == pos.size
+    g.close()

@@ -40,9 +40,24 @@ def _cmap(colors, name):
     return LinearSegmentedColormap.from_list(name, colors)
 
 
-def result_style(field: str, values: np.ndarray):
+# SolidWorks-style rainbow: blue (low) -> cyan -> green -> yellow -> red (high). Asked for by the
+# team so results look like SolidWorks Simulation; the single-hue palettes below stay available
+# ("accessible") because red/green scales are hard to read with colour-vision deficiency.
+_SOLIDWORKS = ["#0000ff", "#0080ff", "#00ffff", "#00ff80", "#00ff00", "#80ff00", "#ffff00", "#ff8000", "#ff0000"]
+COLOR_SCHEMES = {"solidworks": "SolidWorks (blue → green → red)", "accessible": "Single hue (colour-blind safe)"}
+
+
+def result_style(field: str, values: np.ndarray, scheme: str = "solidworks"):
     """(colormap, color limits) for a result field."""
     finite = values[np.isfinite(values)]
+    if scheme == "solidworks":
+        if field == "Factor of safety":
+            hi = float(min(finite.max(), max(3.0, 2 * finite.min()))) if finite.size else 3.0
+            return _cmap(_SOLIDWORKS[::-1], "sw_fos"), (0.0, max(hi, 1e-9))       # red = low safety
+        lo, hi = (float(finite.min()), float(finite.max())) if finite.size else (0.0, 1.0)
+        if hi - lo <= 1e-12 * max(1.0, abs(hi)):
+            hi = lo + max(1e-12, abs(lo) * 1e-6)
+        return _cmap(_SOLIDWORKS, "solidworks"), (lo, hi)
     if field == "Factor of safety":
         hi = float(min(finite.max(), max(3.0, 2 * finite.min()))) if finite.size else 3.0
         return _cmap(_RED_RAMP[::-1], "fos"), (0.0, max(hi, 1e-9))   # dark red = low safety
@@ -100,6 +115,7 @@ class ModelViewer(QtWidgets.QWidget):
     """
 
     selectionChanged = QtCore.Signal(int, list)   # dim, tags
+    locationPicked = QtCore.Signal(float, float, float)   # a clicked point on the model (pick mode)
 
     def __init__(self, parent=None, *, off_screen: bool = False) -> None:
         super().__init__(parent)
@@ -116,6 +132,8 @@ class ModelViewer(QtWidgets.QWidget):
         self._highlight_actors: list = []
         self.data: DisplayData | None = None
         self.mode = 2
+        self.location_mode = False          # True: a click reports the 3D point under the cursor
+        self._minmax_actors: list = []
         self.selection: tuple[int, list[int]] = (2, [])
         self._actors: dict[int, object] = {}
         self._datasets: dict[int, pv.PolyData] = {}
@@ -191,8 +209,12 @@ class ModelViewer(QtWidgets.QWidget):
         self.plotter.render()
 
     def _clear_result_decorations(self) -> None:
-        for name in ("deform", "hint"):
+        # add_point_labels(name="minmax") registers "minmax-labels" and "minmax-points"
+        for name in ("deform", "hint", "minmax-labels", "minmax-points", "minmax_text", "pick_marker"):
             self.plotter.remove_actor(name)
+        for actor in self._minmax_actors:
+            self.plotter.remove_actor(actor)
+        self._minmax_actors = []
         try:
             for title in list(self.plotter.scalar_bars.keys()):
                 self.plotter.remove_scalar_bar(title)
@@ -250,6 +272,12 @@ class ModelViewer(QtWidgets.QWidget):
         self._press = None
         if abs(x - x0) + abs(y - y0) > 4:      # it was a drag (rotate), not a click
             return
+        if self.location_mode:
+            point = self.pick_point(x, y)
+            if point is not None:
+                self.show_pick_marker(point)
+                self.locationPicked.emit(*map(float, point))
+            return
         tag = self.pick(x, y)
         dim, tags = self.selection
         if dim != self.mode:
@@ -276,6 +304,27 @@ class ModelViewer(QtWidgets.QWidget):
         if cell < 0:
             return None
         return int(self._datasets[self.mode].cell_data["entity"][cell])
+
+    def pick_point(self, x: int, y: int):
+        """3D point on the model surface under display position (x, y), or None."""
+        actor = self._actors.get(2)
+        if actor is None:
+            return None
+        picker = vtkCellPicker()
+        picker.SetTolerance(0.002)
+        picker.InitializePickList()
+        picker.AddPickList(actor)
+        picker.PickFromListOn()
+        if not picker.Pick(x, y, 0, self.plotter.renderer) or picker.GetCellId() < 0:
+            return None
+        return np.array(picker.GetPickPosition())
+
+    def show_pick_marker(self, point) -> None:
+        self.plotter.remove_actor("pick_marker")
+        if point is not None and self.project is not None:
+            self.plotter.add_mesh(pv.Sphere(radius=0.01 * self.project.size, center=point), color=COLOR_SELECT,
+                                  name="pick_marker", pickable=False, reset_camera=False)
+        self.plotter.render()
 
     # ------------------------------------------------------------------ overlays
     def _entity_overlay(self, dim: int, tags, color: str, *, width: float = 5, lift: float = 1.0) -> list:
@@ -354,6 +403,28 @@ class ModelViewer(QtWidgets.QWidget):
     def _fixture_glyphs(self, f: Fixture) -> list:
         actors = self._entity_overlay(f.dim, f.tags, COLOR_FIXTURE, width=6, lift=1.5)
         pts, nrm, ent = self._sample(f.dim, f.tags, max_points=16)
+        size = 0.025 * self.project.size
+        if f.kind == "hinge":                   # a pin through the hole
+            try:
+                axis, center, radius = self.project.hinge_geometry(f.dim, f.tags)
+            except ValueError:
+                return actors
+            if self.project.model_dim == 3:
+                proj = (pts - center) @ axis if len(pts) else np.zeros(1)
+                height = float(proj.max() - proj.min()) + 2.5 * radius
+                center = center + axis * float(proj.max() + proj.min()) / 2
+            else:
+                height = 0.02 * self.project.size
+            pin = pv.Cylinder(center=center, direction=axis, radius=0.55 * radius, height=height, resolution=32)
+            actors.append(self.plotter.add_mesh(pin, color=COLOR_FIXTURE, pickable=False, reset_camera=False))
+            return actors
+        if f.kind == "roller" and len(pts) and np.any(nrm):      # balls: free to roll along the face
+            pts, dirs = self.project.inward_directions(pts, nrm, f.dim, ent)
+            balls = [pv.Sphere(radius=size * 0.35, center=p - v * size * 0.4, theta_resolution=12,
+                               phi_resolution=12) for p, v in zip(pts, dirs)]
+            actors.append(self.plotter.add_mesh(pv.merge(balls), color=COLOR_FIXTURE, pickable=False,
+                                                reset_camera=False))
+            return actors
         if len(pts):
             size = 0.025 * self.project.size
             cones = []
@@ -370,11 +441,31 @@ class ModelViewer(QtWidgets.QWidget):
         return actors
 
     def _load_glyphs(self, ld: Load) -> list:
+        length = 0.07 * self.project.size
+        if ld.location is not None:             # force at a point anywhere on the part
+            v = np.asarray(ld.direction, dtype=float)
+            p = np.asarray(ld.location, dtype=float)
+            arrow = pv.Arrow(start=p - v * length * 1.4, direction=v, scale=length * 1.4, tip_length=0.3,
+                             tip_radius=0.12, shaft_radius=0.04)
+            dot = pv.Sphere(radius=0.008 * self.project.size, center=p)
+            return [self.plotter.add_mesh(pv.merge([arrow, dot]), color=COLOR_LOAD, pickable=False,
+                                          reset_camera=False)]
         actors = self._entity_overlay(ld.dim, ld.tags, COLOR_LOAD, width=6, lift=1.5)
         pts, nrm, ent = self._sample(ld.dim, ld.tags, max_points=20)
         if not len(pts):
             return actors
-        length = 0.07 * self.project.size
+        if ld.kind == "moment":                 # arrows circling the axis (right-hand rule)
+            axis = np.asarray(ld.direction, dtype=float) * np.sign(ld.magnitude)
+            centre = pts.mean(axis=0)
+            tang = np.cross(axis, pts - centre)
+            keep = np.linalg.norm(tang, axis=1) > 1e-9 * self.project.size
+            if keep.any():
+                tang = tang[keep] / np.linalg.norm(tang[keep], axis=1, keepdims=True)
+                arrows = [pv.Arrow(start=s, direction=v, scale=length * 0.8, tip_length=0.35, tip_radius=0.14,
+                                   shaft_radius=0.045) for s, v in zip(pts[keep], tang)]
+                actors.append(self.plotter.add_mesh(pv.merge(arrows), color=COLOR_LOAD, pickable=False,
+                                                    reset_camera=False))
+            return actors
         if ld.kind == "pressure":
             pts, dirs = self.project.inward_directions(pts, nrm, ld.dim, ent)
             dirs = dirs * np.sign(ld.magnitude)
@@ -389,12 +480,14 @@ class ModelViewer(QtWidgets.QWidget):
 
     # ------------------------------------------------------------------ results
     def show_result(self, result, field: str, *, deformed: bool = True, scale: float | None = None,
-                    edges: bool = True, reset_camera: bool = False) -> float:
+                    edges: bool = True, reset_camera: bool = False, colors: str = "solidworks",
+                    minmax: bool = True) -> float:
         """Colour the mesh by a result field (optionally on the deformed shape).
 
         Returns the deformation scale factor used.
         """
         mesh = result.mesh
+        self._shown_result = result
         self.plotter.clear_actors()
         self.plotter.remove_legend()
         self._clear_result_decorations()
@@ -414,7 +507,7 @@ class ModelViewer(QtWidgets.QWidget):
         surf = pv.PolyData(pts, faces=cells)
         values = np.asarray(result.field(field), dtype=float)
         unit = result.field_unit(field)
-        cmap, clim = result_style(field, values)
+        cmap, clim = result_style(field, values, colors)
         surf.point_data["value"] = values
         title = f"{field}" + (f" ({unit})" if unit else "")
         self.plotter.add_mesh(surf, scalars="value", cmap=cmap, clim=clim, show_edges=edges,
@@ -432,6 +525,8 @@ class ModelViewer(QtWidgets.QWidget):
                 non_manifold_edges=False, feature_angle=30)
             self.plotter.add_mesh(outline, color="#9aa0a8", line_width=1.0, name="undeformed",
                                   reset_camera=False)
+        if minmax:
+            self._show_minmax(pts, cells, values, field, unit)
         label = (f"Deformation x{scale:.3g}" if deformed else "Undeformed shape") + \
                 f"   |   max |u| = {umax:.4g} mm"
         self.plotter.add_text(label, position="lower_right", font_size=9, color="#30343b", name="deform")
@@ -439,6 +534,40 @@ class ModelViewer(QtWidgets.QWidget):
             self.reset_view()
         self.plotter.render()
         return scale
+
+    def _show_minmax(self, pts, cells, values, field: str, unit: str) -> None:
+        """Mark where the shown field is largest and smallest (on the visible surface)."""
+        # node indices used by the drawn surface cells (cell array: [n, i0, i1, ..., n, ...])
+        used, i = [], 0
+        while i < len(cells):
+            n = int(cells[i])
+            used.extend(cells[i + 1:i + 1 + n])
+            i += n + 1
+        used = np.unique(np.asarray(used, dtype=np.int64))
+        v = values[used]
+        ok = np.isfinite(v)
+        if not ok.any():
+            return
+        idx = used[ok]
+        vmax, vmin = idx[np.argmax(values[idx])], idx[np.argmin(values[idx])]
+        u = f" {unit}" if unit else ""
+        # short tags at the two locations (they can sit close together), values in a corner box
+        actor = self.plotter.add_point_labels(
+            np.array([pts[vmax], pts[vmin]]), ["Max", "Min"], point_size=14, point_color="#111111",
+            render_points_as_spheres=True, text_color="#111111", font_size=12, shape="rounded_rect",
+            shape_color="white", shape_opacity=0.9, always_visible=True, name="minmax", reset_camera=False)
+        lo_xyz = ", ".join(f"{c:.4g}" for c in self.project_coords(vmin))
+        hi_xyz = ", ".join(f"{c:.4g}" for c in self.project_coords(vmax))
+        text = f"Max  {values[vmax]:.4g}{u}  at ({hi_xyz})\nMin  {values[vmin]:.4g}{u}  at ({lo_xyz})"
+        self.plotter.add_text(text, position="upper_left", font_size=10, color="#30343b", name="minmax_text")
+        self._minmax_actors = [actor]
+
+    def project_coords(self, node: int):
+        """Undeformed coordinates of a result node (for the min / max text)."""
+        r = getattr(self, "_shown_result", None)
+        if r is None:
+            return ()
+        return r.mesh.nodes[node, : r.ndim]
 
     def screenshot(self, path: str) -> None:
         self.plotter.screenshot(path)

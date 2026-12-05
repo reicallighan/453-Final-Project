@@ -69,8 +69,8 @@ python -m fea app part.step            &REM open a model directly
 | **Open...** | STEP / IGES / BREP, SolidWorks `.sldprt`, STL, Gmsh `.geo` or `.msh` |
 | **New shape...** | rectangle or plate with hole (2D, x-y plane), box or cylinder (3D) |
 | **Select: Faces / Edges / Points** | what a click in the 3D view selects. Ctrl+click adds or removes, and clicking empty space clears |
-| **Add fixture** | fixed in all directions, or only in chosen directions (roller / slider) |
-| **Add load** | **Force** (N with a direction; **Total** = shared by the selection, **Per item** = each selected point/edge/face gets the full force, like SolidWorks), **Pressure** (MPa, normal to the surface, + pushes in) or **Traction** (MPa, with a direction) |
+| **Add fixture** | **Fixed** in all directions or only in chosen X/Y/Z directions; **Roller / slider** (no motion through a face of any orientation, flat or curved, free to slide along it); **Pin / hinge** on a round hole (rotates about the hole's axis, optionally no sliding along it) |
+| **Add load** | **Force** (N with a direction; **Total** = shared by the selection, **Per item** = each selected point/edge/face gets the full force, like SolidWorks), **Pressure** (MPa, normal to the surface, + pushes in), **Traction** (MPa, with a direction) or **Moment** (N·mm about an axis; 2D: ±Z). A force can also act at **any point on the part**: click it in the view (*Pick on model*) or type x, y, z |
 | **Material library** | the built-in materials table (MPa / GPa / psi / ksi), add your own, assign one to the model |
 | **Mesh** | element size (automatic = half the part's typical section thickness, so about 2 elements through thin sections) and **quadratic elements by default**. Linear elements (tri3/quad4/tet4) are far too stiff in bending; the Checks panel and Solve warn about them and about too-coarse meshes |
 | **Solve** | static analysis; results view, sidebar summary and solver report |
@@ -81,6 +81,11 @@ edit it, press Delete to remove it, and select an item to highlight it in the vi
 **Checks** panel below it says what is still missing (material, fixtures, loads, mesh).
 Mouse in the 3D view: left-drag rotates, right-drag zooms, middle-drag pans, **R** resets
 the view.
+
+After solving, the **Results view** panel picks the field and its colours: **SolidWorks**
+(blue → green → red, the default) or **Single hue** (colour-blind safe). **Min / max labels**
+mark where the shown field is largest and smallest, with values and coordinates in the corner.
+**Graph...** plots any field along X, Y or Z (e.g. a beam's deflection curve), with CSV export.
 
 How it works: fixtures and loads are attached to the geometry's faces, edges and
 points. When you mesh, the app turns each one into a Gmsh physical group, so the mesh
@@ -358,7 +363,12 @@ print(lc.summary())                              # supports, loads and their res
 F = lc.load_vector()                             # global force vector
 
 # other options
-# lc.fix("left", "x")                            # only some components (roller)
+# lc.fix("left", "x")                            # only some components (x/y/z)
+# lc.roller("slope")                             # no motion along the face normal, any orientation
+# lc.hinge("hole")                               # pin: radial (+ axial) fixed, rotates about the
+#                                                # hole axis (fitted to the mesh, or axis=, center=)
+# lc.constrain_direction("edge", (1, 1, 0))      # u . d = 0 for any direction d
+# lc.moment("tip", (0, 0, 5e4))                  # N mm; 2D: a scalar about z
 # lc.displacement("tip", uy=-0.5)                # prescribed non-zero displacement (mm)
 # lc.distributed_load("hole", pressure=5.0)      # MPa, normal; + pushes into the body
 # lc.distributed_load("tip", total_force=(0, -400))              # N, spread uniformly
@@ -382,6 +392,15 @@ F = lc.load_vector()                             # global force vector
 - Pressure uses the outward normal of the element next to each edge or face, so
   pressure inside a hole correctly pushes outward.
 - Conflicting supports (same dof fixed to two different values) raise an error.
+- Rollers, hinges and `constrain_direction` constrain a node along directions that need not
+  be x, y or z. Each such node gets its own orthonormal frame (first axes = the constrained
+  directions, from an SVD), so `reduce` works with `K̃ = TᵀKT` and the constraints become
+  ordinary fixed dofs; `expand` rotates back (`u = T ũ`). Reactions are `K u − F` at every
+  supported node.
+- A hinge fits the hole's axis to the face normals (SVD), refines axis and centre by least
+  squares, and refuses selections that are not round or cover less than 90° of a circle.
+- `moment` spreads `M` over the selection as nodal forces `f = w (I⁻¹M) × r` about the
+  weighted centroid (`w` = tributary area): zero net force and exactly the moment `M`.
 
 See [`examples/load_case_demo.py`](examples/load_case_demo.py).
 

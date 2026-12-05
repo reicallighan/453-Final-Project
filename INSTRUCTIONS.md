@@ -5,7 +5,7 @@ linear-elastic static analysis, from geometry to stress results.
 
 **Contents:** [1. Install](#1-install-once) · [2. Start](#2-start-the-app) ·
 [3. Run an analysis](#3-run-an-analysis-step-by-step) · [4. Read results](#4-read-the-results-correctly) ·
-[5. Units](#5-units) · [6. Troubleshooting](#6-troubleshooting) · [7. Not done yet](#7-not-done-yet) ·
+[5. Units](#5-units) · [6. Troubleshooting](#6-troubleshooting) · [7. Limits](#7-limits) ·
 [8. For developers](#8-for-developers)
 
 ---
@@ -81,13 +81,22 @@ The selection turns yellow.
 
 ### 3.3 Add fixtures (supports)
 
-Select the face, edge or point, then click **Add fixture**:
+![Add fixture dialog](docs/images/7_fixture_dialog.png)
 
-- **Fixed (all directions):** a clamped support.
-- **Fixed in selected directions:** tick X, Y or Z to make a roller or slider (e.g. fix only Y).
+Select the face, edge or point, then click **Add fixture** and pick a **Type**:
+
+| Type | Select | What it does |
+|---|---|---|
+| **Fixed (all directions)** | faces, edges or points | Clamped: the selection cannot move at all. |
+| **Fixed in selected directions** | faces, edges or points | Tick X, Y and/or Z; only those directions are held (e.g. fix only Y). |
+| **Roller / slider** | faces (2D: edges) | No motion *through* the face; it can slide along it. Works on faces at any angle and on curved faces, not just faces lined up with X, Y or Z. |
+| **Pin / hinge** | the inside face(s) of a **round hole** (2D: the hole's edge) | The hole cannot move sideways, so the part can only **rotate about the hole's axis**. Tick *Also stop sliding along the hole axis* to stop it sliding along the pin too. |
+
+> ⚠ A pin alone lets the part spin around it. Add a second support (e.g. a roller at the
+> other end), or the solve reports "not held well enough".
 
 The dialog stays open while you click in the view; its list ticks whatever you select.
-Blue cones show fixtures.
+Fixtures are drawn in the view: blue cones (fixed), balls (roller), a pin through the hole (hinge).
 
 ### 3.4 Add loads
 
@@ -100,11 +109,16 @@ Click **Add load** and pick one of these:
 | **Force** | N | Pick a direction (±X/±Y/±Z or a custom vector). **Total** shares the force over everything selected; **Per item** gives *each* selected face, edge or point the full force, the same as SolidWorks' "Per item". |
 | **Pressure** | MPa | Acts perpendicular to the surface. Positive pushes **into** the part. |
 | **Traction** | MPa | Force per area in a direction you choose. |
+| **Moment** | N·mm | Twists the selected faces (2D: edges) or points about an axis you choose (right-hand rule: thumb along the axis, fingers show the turn). In 2D it is about Z: **+Z** is counter-clockwise, **−Z** clockwise. The app spreads it over the selection as forces that add up to the moment and no net force. |
+
+**A force at any point of the part:** in the load dialog set **Apply to → A point anywhere
+on the part**, press **Pick on model** and click the spot in the 3D view (or type x, y, z in
+mm). The force acts at the mesh node nearest to that point.
 
 > ⚠ When you compare with SolidWorks, check its *Total* vs *Per item* setting. That alone can
 > make a factor-of-2 difference.
 
-Red arrows show loads.
+Red arrows show loads; a moment shows as arrows circling its axis.
 
 ### 3.5 Assign a material
 
@@ -138,14 +152,31 @@ needs a material, at least one fixture, and at least one load (or gravity).
 - **Results view** panel (bottom left):
   - **Show** chooses the result: displacement (total or X/Y/Z), von Mises stress, factor
     of safety, principal stresses, Tresca, and any stress or strain component.
+  - **Colors:** *SolidWorks* (default) runs blue (low) → green → red (high), like SolidWorks;
+    for factor of safety, red means low safety. *Single hue* is a light-to-dark scale (two
+    colours meeting at grey for results with + and − values, such as stress X). It stays
+    readable for colour-blind readers and in black-and-white prints.
+  - **Min / max labels** marks where the shown result is largest and smallest on the part.
+    The box at the top left gives both values and their x, y, z positions (undeformed, in mm).
   - **Deformed shape** draws the part bent, magnified by the "x" factor (exaggerated so you can
     see it). The thin outline is the undeformed part.
+  - **Graph...** plots a result along the part (see below).
 - **Sidebar → Results** lists max displacement, max von Mises, min factor of safety,
   reactions and the equilibrium check.
 - **Solver report...** gives the full numbers: peaks, reactions, and all equilibrium and
   compatibility checks of the governing equations.
 - **Model view** returns to editing. Changing anything marks the results "out of date";
   solve again.
+
+**Displacement graph (Graph...)**
+
+![Displacement graph](docs/images/6_graph.png)
+
+The graph cuts the part into slices along X, Y or Z and plots one value per slice. It opens on
+the largest displacement component along the part's longest direction, which for a beam is
+its deflection curve. Change **Show** for any other result, and **Per slice** for the
+largest magnitude, average, maximum or minimum in each slice. **Export CSV...** saves the
+numbers for Excel or a report; the toolbar zooms and saves the picture.
 
 ### 3.9 Mesh convergence (recommended before trusting a result)
 
@@ -194,7 +225,8 @@ STEP, IGES and SolidWorks parts are read in mm automatically. **Keep STL files i
 | "Windows Smart App Control is still checking..." or "An Application Control policy has blocked this file" | Windows has not finished approving the new 3D-library files yet (only right after installing). Wait a minute and start again. If it never goes away, Smart App Control is permanently blocking a file: send `app.log` to the team. Turning Smart App Control off fixes it, but Windows only lets you turn it back on by reinstalling, so ask before doing that. |
 | App doesn't open / closes at once | Open `%LOCALAPPDATA%\megn453-fea\app.log` and send it to the team. |
 | `.sldprt` won't open | It needs SolidWorks on this PC. Otherwise export STEP from SolidWorks and open that. |
-| "Not held well enough" when solving | The part can still slide or spin. Add fixtures, e.g. fix one face fully. |
+| "Not held well enough" when solving | The part can still slide or spin. Add fixtures, e.g. fix one face fully. A pin / hinge alone always leaves the rotation about the pin free; rollers alone can leave sliding free. |
+| "needs a round hole" when adding a pin / hinge | Select the inside face(s) of a round hole, not a flat face. CAD programs often split a hole into two half faces: select both. |
 | Results look far too stiff | You are probably on **Linear** elements. Mesh with **Quadratic**. |
 | Results differ from SolidWorks by 2× | Check SolidWorks' **Total vs Per item** force setting. |
 | Huge peak stress at a corner | A stress singularity (see §4). Read the stress away from the corner. |
@@ -203,15 +235,15 @@ STEP, IGES and SolidWorks parts are read in mm automatically. **Keep STL files i
 | "element ... is inverted or degenerate" | Curved elements folded at a hole or fillet. The app now repairs these automatically after meshing (the Checks panel says so). If it still appears, mesh with a slightly different element size. |
 | High stress at a hole in an STL model that keeps rising | Expected: the STL hole is made of flat facets. Use the `.sldprt` or a STEP file for stresses at holes. |
 
-## 7. Not done yet
+## 7. Limits
 
-Still to do from `Prompts.txt`:
-- moment loads
-- pinned / hinge supports
-- roller supports on faces that are not aligned with X, Y or Z
-- markers for the min/max stress location
-- a displacement graph
-- a SolidWorks-style green-to-red color scale
+- **Linear static only:** small deflections, linear-elastic material, no contact, no dynamics.
+- **One material per model.**
+- **Temperature loads:** the solver includes thermal strain (Hooke's law with ΔT), but the app
+  always uses ΔT = 0.
+- **A pin / hinge is ideal:** the hole keeps its round shape against a rigid pin and the part
+  turns freely. Real pins have clearance and contact; the stress right at the hole edge is an
+  estimate.
 
 ## 8. For developers
 

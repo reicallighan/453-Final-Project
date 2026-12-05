@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import warnings
 
+import numpy as np
+
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..materials import MATERIAL_LIBRARY, STRESS_UNITS, Material
@@ -154,7 +156,8 @@ class _ItemDialog(QtWidgets.QDialog):
         layout = QtWidgets.QVBoxLayout(self)
         layout.addLayout(self.form)
         layout.addWidget(picker, 1)
-        layout.addWidget(_help(help_text))
+        self.help_label = _help(help_text)
+        layout.addWidget(self.help_label)
         layout.addWidget(self.error)
         layout.addWidget(self.buttons)
         picker.changed.connect(lambda: self.previewChanged.emit(picker.checked()))
@@ -171,7 +174,12 @@ class _ItemDialog(QtWidgets.QDialog):
 
 
 class FixtureDialog(_ItemDialog):
-    """Add or edit a fixture (fully fixed, or fixed in chosen directions)."""
+    """Add or edit a support: fixed, fixed in chosen directions, roller, or pin / hinge."""
+
+    KINDS = [("Fixed (all directions)", "fixed"),
+             ("Fixed in selected directions (X / Y / Z)", "directions"),
+             ("Roller / sliding (no motion through the face)", "roller"),
+             ("Pin / hinge (round hole: rotates about its axis)", "hinge")]
 
     def __init__(self, project: Project, fixture: Fixture | None = None, selection=None, parent=None) -> None:
         super().__init__(project, "Edit fixture" if fixture else "Add fixture", parent)
@@ -179,7 +187,8 @@ class FixtureDialog(_ItemDialog):
         self.name = QtWidgets.QLineEdit(fixture.name if fixture else "")
         self.name.setPlaceholderText("automatic")
         self.kind = QtWidgets.QComboBox()
-        self.kind.addItems(["Fixed (all directions)", "Fixed in selected directions (roller / slider)"])
+        for label, key in self.KINDS:
+            self.kind.addItem(label, key)
         self.boxes = {}
         row = QtWidgets.QHBoxLayout()
         for c in "xyz"[: project.ndim]:
@@ -188,46 +197,83 @@ class FixtureDialog(_ItemDialog):
             self.boxes[c] = cb
             row.addWidget(cb)
         row.addStretch(1)
+        self.dirs_widget = QtWidgets.QWidget()
+        self.dirs_widget.setLayout(row)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.axial = QtWidgets.QCheckBox("Also stop sliding along the hole axis")
+        self.axial.setChecked(True if fixture is None else fixture.axial)
         self.form.addRow("Name", self.name)
         self.form.addRow("Type", self.kind)
-        self.form.addRow("Directions", row)
+        self.form.addRow("Directions", self.dirs_widget)
+        self.form.addRow("", self.axial)
+        self.info = _help("")
+        self.picker = EntityPicker(project, project.allowed_dims("fixture"))
         self.kind.currentIndexChanged.connect(self._kind_changed)
-        if fixture and len(fixture.components) < project.ndim:
-            self.kind.setCurrentIndex(1)
+        if fixture:
+            key = fixture.kind if fixture.kind != "fixed" else (
+                "fixed" if len(fixture.components) >= project.ndim else "directions")
+            self.kind.setCurrentIndex([k for _, k in self.KINDS].index(key))
             for c, cb in self.boxes.items():
                 cb.setChecked(c in fixture.components)
         self._kind_changed()
-        self.picker = EntityPicker(project, project.allowed_dims("fixture"))
         if fixture:
             self.picker.set_checked(fixture.dim, fixture.tags)
         elif selection and selection[1]:
             self.picker.set_checked(*selection)
         self._finish_layout(self.picker, "Click points, edges or faces in the 3D view (Ctrl+click for "
-                                         "several), or tick them in the list. A fixture sets the chosen "
-                                         "displacement components to zero.")
+                                         "several), or tick them in the list.")
+        self.layout().insertWidget(1, self.info)
 
     def _kind_changed(self) -> None:
-        partial = self.kind.currentIndex() == 1
-        for cb in self.boxes.values():
-            cb.setEnabled(partial)
-            if not partial:
+        kind = self.kind.currentData()
+        p = self.project
+        boundary = DIM_NAMES[p.model_dim - 1].lower() + "s"
+        self.form.setRowVisible(self.dirs_widget, kind == "directions")
+        self.form.setRowVisible(self.axial, kind == "hinge" and p.ndim == 3)
+        if kind != "directions":
+            for cb in self.boxes.values():
                 cb.setChecked(True)
+        texts = {
+            "fixed": "Clamped: no movement in any direction. On a single point or edge this acts as a "
+                     "pin (the part can still turn about it).",
+            "directions": "Only the ticked directions are fixed, e.g. tick only Y for a support that "
+                          "lets the part slide in X.",
+            "roller": f"Roller / frictionless: the selected {boundary} cannot move through themselves "
+                      "(normal direction) but can slide along. Works on angled and curved surfaces.",
+            "hinge": f"Pin / hinge: select the inside of a round hole ({boundary}). The hole cannot move "
+                     "sideways, so the part can only rotate about the hole's axis. Add another support "
+                     "elsewhere, or the part spins freely.",
+        }
+        self.info.setText(texts[kind])
+        dims = p.allowed_dims("fixture" if kind in ("fixed", "directions") else kind)
+        self.picker.set_dims(dims)
 
     def _build(self):
         checked = self.picker.checked()
-        if not checked:
-            raise ValueError("nothing selected")
+        if not checked or not checked[1]:
+            raise ValueError(_nothing_selected(self.picker.dims))
+        kind = self.kind.currentData()
         comps = "".join(c for c, cb in self.boxes.items() if cb.isChecked())
         name = self.name.text().strip() or (self.old.name if self.old else None)
-        return self.project.make_fixture(checked[0], checked[1], comps, name), self.old
+        fkind = "fixed" if kind in ("fixed", "directions") else kind
+        return self.project.make_fixture(checked[0], checked[1], comps, name, fkind,
+                                         self.axial.isChecked()), self.old
+
+
+def _nothing_selected(dims) -> str:
+    names = " / ".join(DIM_NAMES[d].lower() for d in dims)
+    return f"select at least one {names}: tick it in the list or click it in the view"
 
 
 class LoadDialog(_ItemDialog):
-    """Add or edit a force, pressure or traction load."""
+    """Add or edit a force, pressure, traction or moment load, on entities or at any point."""
+
+    locationModeChanged = QtCore.Signal(bool)     # "pick a point on the model" switched on / off
 
     DIRECTIONS = [("+X", (1, 0, 0)), ("-X", (-1, 0, 0)), ("+Y", (0, 1, 0)), ("-Y", (0, -1, 0)),
                   ("+Z", (0, 0, 1)), ("-Z", (0, 0, -1)), ("Custom vector", None)]
-    KINDS = [("Force (N)", "force"), ("Pressure (MPa)", "pressure"), ("Traction (MPa)", "traction")]
+    KINDS = [("Force (N)", "force"), ("Pressure (MPa)", "pressure"), ("Traction (MPa)", "traction"),
+             ("Moment (N·mm)", "moment")]
 
     def __init__(self, project: Project, load: Load | None = None, selection=None, parent=None) -> None:
         super().__init__(project, "Edit load" if load else "Add load", parent)
@@ -259,13 +305,32 @@ class LoadDialog(_ItemDialog):
                                      "point, edge or face.")
         if load is not None and load.distribution == "per_item":
             self.distribution.setCurrentIndex(1)
+        self.where = QtWidgets.QComboBox()
+        self.where.addItem("Selected points / edges / faces", "entities")
+        self.where.addItem("A point anywhere on the part (click or type x, y, z)", "location")
+        self.loc = [_spin(v, decimals=4) for v in (0.0, 0.0, 0.0)][: project.ndim]
+        loc_row = QtWidgets.QHBoxLayout()
+        loc_row.setContentsMargins(0, 0, 0, 0)
+        for axis, s_ in zip("xyz", self.loc):
+            loc_row.addWidget(QtWidgets.QLabel(axis))
+            loc_row.addWidget(s_)
+        self.pick_btn = QtWidgets.QPushButton("Pick on model")
+        self.pick_btn.setCheckable(True)
+        self.pick_btn.setToolTip("Then click anywhere on the part in the 3D view")
+        self.pick_btn.toggled.connect(self.locationModeChanged.emit)
+        loc_row.addWidget(self.pick_btn)
+        self.loc_widget = QtWidgets.QWidget()
+        self.loc_widget.setLayout(loc_row)
         self.form.addRow("Name", self.name)
         self.form.addRow("Type", self.kind)
         self.form.addRow("Magnitude", self.magnitude)
         self.form.addRow("Force is", self.distribution)
         self.form.addRow("Direction", self.direction)
         self.form.addRow("", self.custom_widget)
+        self.form.addRow("Apply to", self.where)
+        self.form.addRow("Point", self.loc_widget)
         self.picker = EntityPicker(project, project.allowed_dims("force"))
+        self.where.currentIndexChanged.connect(self._where_changed)
         self.info = _help("")
         self.kind.currentIndexChanged.connect(self._kind_changed)
         self.direction.currentIndexChanged.connect(self._direction_changed)
@@ -273,17 +338,23 @@ class LoadDialog(_ItemDialog):
             self.kind.setCurrentIndex([k for _, k in self.KINDS].index(load.kind))
             if load.direction is not None:
                 self._set_direction(load.direction)
+            if load.location is not None:
+                self.where.setCurrentIndex(1)
+                for s_, v in zip(self.loc, load.location):
+                    s_.setValue(v)
         else:
             self.direction.setCurrentIndex(self.direction.findText("-Y" if project.ndim == 2 else "-Z"))
         self._kind_changed()
         self._direction_changed()
-        if load:
+        self._where_changed()
+        if load and load.location is None:
             self.picker.set_checked(load.dim, load.tags)
         elif selection and selection[1]:
             self.picker.set_checked(*selection)
         self._finish_layout(self.picker, "Click the points, edges or faces that carry the load in the 3D "
                                          "view (Ctrl+click for several), or tick them in the list.")
         self.layout().insertWidget(1, self.info)
+        self._where_changed()
 
     def _set_direction(self, vec) -> None:
         for i in range(self.direction.count()):
@@ -298,10 +369,30 @@ class LoadDialog(_ItemDialog):
     def _kind_changed(self) -> None:
         kind = self.kind.currentData()
         pressure = kind == "pressure"
+        moment2d = kind == "moment" and self.project.ndim == 2
         self.form.setRowVisible(self.direction, not pressure)
-        self.form.setRowVisible(self.distribution, kind == "force")
+        self.form.setRowVisible(self.where, kind == "force")
+        if kind != "force" and self.where.currentData() == "location":
+            self.where.setCurrentIndex(0)
+        self.form.setRowVisible(self.distribution, kind == "force" and self.where.currentData() == "entities")
+        self.form.labelForField(self.direction).setText("Axis" if kind == "moment" else "Direction")
+        # moments in 2D turn about z: offer counter-clockwise / clockwise only
+        self.direction.blockSignals(True)
+        current = self.direction.currentData()
+        self.direction.clear()
+        if moment2d:
+            self.direction.addItem("Counter-clockwise (+Z)", (0, 0, 1))
+            self.direction.addItem("Clockwise (-Z)", (0, 0, -1))
+        else:
+            for label, vec in self.DIRECTIONS:
+                if self.project.ndim == 2 and vec is not None and vec[2] != 0:
+                    continue
+                self.direction.addItem(label, vec)
+        idx = next((i for i in range(self.direction.count()) if self.direction.itemData(i) == current), 0)
+        self.direction.setCurrentIndex(idx)
+        self.direction.blockSignals(False)
         self._update_custom_row()
-        self.magnitude.setSuffix(" N" if kind == "force" else " MPa")
+        self.magnitude.setSuffix({"force": " N", "moment": " N·mm"}.get(kind, " MPa"))
         boundary = DIM_NAMES[self.project.model_dim - 1].lower() + "s"
         texts = {
             "force": f"Force in N. 'Total': spread uniformly over the selected {boundary} or split "
@@ -311,9 +402,46 @@ class LoadDialog(_ItemDialog):
             "traction": f"Force per unit area on {boundary}, in the chosen direction"
                         + (f" (in 2D it acts on edge length x thickness = {self.project.thickness:g} mm)."
                            if self.project.ndim == 2 else "."),
+            "moment": "Moment (torque) about the chosen axis, right-hand rule, acting about the centre of "
+                      "the selected faces / edges / points. It is applied as balanced forces (no net "
+                      "force), so it twists or bends the part without pushing it.",
         }
         self.info.setText(texts[kind])
-        self.picker.set_dims(self.project.allowed_dims(kind))
+        dims = self.project.allowed_dims(kind)
+        self.picker.set_dims(dims)
+        if kind == "moment" and not self.picker.checked()[1]:
+            # moments usually act on a face (3D) or an edge (2D)
+            self.picker.dim_combo.setCurrentIndex(self.picker.dims.index(self.project.model_dim - 1))
+
+    def _where_changed(self) -> None:
+        location = self.where.currentData() == "location" and self.kind.currentData() == "force"
+        if not location and getattr(self, "_in_location", False):
+            self._in_location = False
+            self._kind_changed()
+            return
+        self._in_location = location
+        self.form.setRowVisible(self.loc_widget, location)
+        self.form.setRowVisible(self.distribution, self.kind.currentData() == "force" and not location)
+        self.picker.setVisible(not location)
+        if location:
+            self.info.setText("Force in N at one point of the part: press 'Pick on model' and click the "
+                              "spot in the 3D view, or type its x, y, z (mm). It acts at the mesh node "
+                              "nearest to that point.")
+        if getattr(self, "help_label", None) is not None:
+            self.help_label.setVisible(not location)
+        if not location and self.pick_btn.isChecked():
+            self.pick_btn.setChecked(False)
+
+    def set_location(self, x: float, y: float, z: float) -> None:
+        """Called by the main window when a point on the model is clicked in pick mode."""
+        for s_, v in zip(self.loc, (x, y, z)):
+            s_.setValue(v)
+        self.pick_btn.setChecked(False)
+
+    def done(self, result: int) -> None:  # leaving the dialog ends point-picking
+        if self.pick_btn.isChecked():
+            self.pick_btn.setChecked(False)
+        super().done(result)
 
     def _direction_changed(self) -> None:
         self._update_custom_row()
@@ -323,14 +451,18 @@ class LoadDialog(_ItemDialog):
         self.form.setRowVisible(self.custom_widget, show)
 
     def _build(self):
-        checked = self.picker.checked()
-        if not checked:
-            raise ValueError("nothing selected")
         kind = self.kind.currentData()
         vec = self.direction.currentData()
         if vec is None:
             vec = tuple(s.value() for s in self.custom)
         name = self.name.text().strip() or (self.old.name if self.old else None)
+        if kind == "force" and self.where.currentData() == "location":
+            loc = tuple(s_.value() for s_ in self.loc)
+            return self.project.make_load("force", -1, (), self.magnitude.value(), vec, name,
+                                          location=loc), self.old
+        checked = self.picker.checked()
+        if not checked or not checked[1]:
+            raise ValueError(_nothing_selected(self.picker.dims))
         return self.project.make_load(kind, checked[0], checked[1], self.magnitude.value(),
                                       None if kind == "pressure" else vec, name,
                                       self.distribution.currentData()), self.old
@@ -815,3 +947,129 @@ class ConvergenceResultsDialog(QtWidgets.QDialog):
                         fontsize=8.5, color=ink)
             ax.margins(x=0.12, y=0.18)
         return FigureCanvasQTAgg(fig)
+
+
+class GraphDialog(QtWidgets.QDialog):
+    """Graph of a result along the part: e.g. the deflection curve of a beam.
+
+    The part is cut into slices along the chosen axis; each point of the graph is one slice
+    (by default the value with the largest magnitude in it, which gives the deflection curve).
+    """
+
+    STATS = [("Largest magnitude (keeps sign)", "absmax"), ("Average", "mean"),
+             ("Maximum", "max"), ("Minimum", "min")]
+
+    def __init__(self, result, parent=None) -> None:
+        super().__init__(parent)
+        self.result = result
+        self.setWindowTitle("Result graph")
+        layout = QtWidgets.QVBoxLayout(self)
+        controls = QtWidgets.QHBoxLayout()
+        self.quantity = QtWidgets.QComboBox()
+        self.quantity.addItems(result.available_fields())
+        self.axis = QtWidgets.QComboBox()
+        axes = "XYZ"[: result.ndim]
+        self.axis.addItems([f"along {a}" for a in axes])
+        mesh = result.mesh
+        ext = np.ptp(mesh.nodes[:, : result.ndim], axis=0)
+        self.axis.setCurrentIndex(int(np.argmax(ext)))
+        comps = [f"Displacement {a}" for a in axes]
+        biggest = max(comps, key=lambda c: float(np.abs(result.field(c)).max()))
+        self.quantity.setCurrentText(biggest)
+        self.stat = QtWidgets.QComboBox()
+        for label, key in self.STATS:
+            self.stat.addItem(label, key)
+        self.slices = QtWidgets.QSpinBox()
+        self.slices.setRange(5, 500)
+        self.slices.setValue(60)
+        self.slices.setSuffix(" slices")
+        for w, lab in ((self.quantity, "Show"), (self.axis, ""), (self.stat, "Per slice"), (self.slices, "")):
+            if lab:
+                controls.addWidget(QtWidgets.QLabel(lab))
+            controls.addWidget(w)
+        controls.addStretch(1)
+        layout.addLayout(controls)
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
+        from matplotlib.figure import Figure
+
+        self.figure = Figure(figsize=(8.5, 4.6), dpi=100, facecolor="white", layout="constrained")
+        self.canvas = FigureCanvasQTAgg(self.figure)
+        layout.addWidget(NavigationToolbar2QT(self.canvas, self))
+        layout.addWidget(self.canvas, 1)
+        self.note = _help("")
+        layout.addWidget(self.note)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        export = buttons.addButton("Export CSV...", QtWidgets.QDialogButtonBox.ActionRole)
+        export.clicked.connect(self._export)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        for w in (self.quantity, self.axis, self.stat):
+            w.currentIndexChanged.connect(self._draw)
+        self.slices.valueChanged.connect(self._draw)
+        self.resize(980, 640)
+        self._draw()
+
+    def curve(self) -> tuple[np.ndarray, np.ndarray]:
+        """(slice centre positions, statistic of the quantity in each slice)."""
+        r = self.result
+        x = r.mesh.nodes[:, self.axis.currentIndex()]
+        v = np.asarray(r.field(self.quantity.currentText()), dtype=float)
+        used = np.zeros(r.mesh.n_nodes, dtype=bool)
+        for b in r.mesh.domain_blocks():
+            used[b.connectivity.ravel()] = True
+        x, v = x[used & np.isfinite(v)], v[used & np.isfinite(v)]
+        n = self.slices.value()
+        edges = np.linspace(x.min(), x.max(), n + 1)
+        which = np.clip(np.digitize(x, edges) - 1, 0, n - 1)
+        stat = self.stat.currentData()
+        pos, val = [], []
+        for k in range(n):
+            vk = v[which == k]
+            if vk.size == 0:
+                continue
+            pos.append((edges[k] + edges[k + 1]) / 2)
+            if stat == "absmax":
+                val.append(vk[np.argmax(np.abs(vk))])
+            else:
+                val.append(getattr(np, stat)(vk))
+        return np.asarray(pos), np.asarray(val)
+
+    def _draw(self, *_args) -> None:
+        pos, val = self.curve()
+        q = self.quantity.currentText()
+        unit = self.result.field_unit(q)
+        axis = "XYZ"[self.axis.currentIndex()]
+        ink, muted, grid, series = "#30343b", "#6b7078", "#e3e6ea", "#257de0"
+        self.figure.clear()
+        ax = self.figure.add_subplot(111)
+        ax.plot(pos, val, color=series, linewidth=2, marker="o", markersize=4.5,
+                markeredgecolor="white", markeredgewidth=0.8)
+        if val.size and val.min() < 0 < val.max():
+            ax.axhline(0, color=muted, linewidth=0.8)
+        ax.set_title(f"{q} along {axis}", loc="left", fontsize=11, color=ink)
+        ax.set_xlabel(f"position {axis} (mm)", fontsize=9, color=muted)
+        ax.set_ylabel(f"{q}" + (f" ({unit})" if unit else ""), fontsize=9, color=muted)
+        ax.tick_params(colors=muted, labelsize=8.5)
+        ax.grid(True, color=grid, linewidth=0.8)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            ax.spines[side].set_color(grid)
+        if val.size:
+            k = int(np.argmax(np.abs(val)))
+            ax.annotate(f"{val[k]:.4g}{(' ' + unit) if unit else ''} at {axis} = {pos[k]:.4g}",
+                        (pos[k], val[k]), textcoords="offset points", xytext=(8, 8), fontsize=9, color=ink)
+        self.canvas.draw_idle()
+        self.note.setText(f"Each point is one of {self.slices.value()} slices along {axis}; the value is the "
+                          f"{self.stat.currentText().lower()} of the nodes in that slice.")
+
+    def _export(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export graph data", "graph.csv", "CSV (*.csv)")
+        if not path:
+            return
+        pos, val = self.curve()
+        axis = "XYZ"[self.axis.currentIndex()]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"position_{axis}_mm,{self.quantity.currentText()}\n")
+            for a, b in zip(pos, val):
+                f.write(f"{a:.9g},{b:.9g}\n")

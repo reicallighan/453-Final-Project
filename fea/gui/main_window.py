@@ -17,11 +17,12 @@ from .dialogs import (
     NewShapeDialog,
     ConvergenceDialog,
     ConvergenceResultsDialog,
+    GraphDialog,
     ReportDialog,
     SolveDialog,
 )
 from .project import DIM_NAMES, OPEN_FILE_FILTER, SOLIDWORKS_EXTENSIONS, Fixture, Load, Project
-from .viewer import COLOR_FIXTURE, COLOR_LOAD, ModelViewer, auto_scale
+from .viewer import COLOR_FIXTURE, COLOR_LOAD, COLOR_SCHEMES, ModelViewer, auto_scale
 
 ROLE_ITEM = QtCore.Qt.UserRole + 1
 
@@ -207,16 +208,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self.edges_box = QtWidgets.QCheckBox("Mesh edges")
         self.edges_box.setChecked(True)
         self.edges_box.toggled.connect(lambda _c: self._show_results())
+        self.minmax_box = QtWidgets.QCheckBox("Min / max labels")
+        self.minmax_box.setChecked(True)
+        self.minmax_box.toggled.connect(lambda _c: self._show_results())
+        self.colors_combo = QtWidgets.QComboBox()
+        for key, label in COLOR_SCHEMES.items():
+            self.colors_combo.addItem(label, key)
+        self.colors_combo.currentIndexChanged.connect(lambda _i: self._show_results())
         row = QtWidgets.QHBoxLayout()
         self.view_btn = QtWidgets.QPushButton("Model view")
         self.view_btn.clicked.connect(self._toggle_view)
         report = QtWidgets.QPushButton("Solver report...")
         report.clicked.connect(self.show_report)
+        graph = QtWidgets.QPushButton("Graph...")
+        graph.setToolTip("Displacement (or any result) along the part")
+        graph.clicked.connect(self.show_graph)
         row.addWidget(self.view_btn)
+        row.addWidget(graph)
         row.addWidget(report)
         form.addRow("Show", self.field_combo)
+        form.addRow("Colors", self.colors_combo)
         form.addRow(self.deformed, self.scale_spin)
-        form.addRow(self.edges_box)
+        form.addRow(self.edges_box, self.minmax_box)
         form.addRow(row)
         box.setVisible(False)
         self.results_box = box
@@ -487,6 +500,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._close_item_dialog()
         self._open_dialog = dlg
         self.viewer.selectionChanged.connect(dlg.picker.on_view_selection)
+        if hasattr(dlg, "locationModeChanged"):          # load dialog: "point anywhere on the part"
+            def location_mode(on, d=dlg):
+                self.viewer.location_mode = bool(on)
+                if on:
+                    self.statusBar().showMessage("Click the point on the part where the force acts.")
+            dlg.locationModeChanged.connect(location_mode)
+            self.viewer.locationPicked.connect(dlg.set_location)
         dlg.previewChanged.connect(lambda sel: self.viewer.highlight(*(sel if sel else (None,))))
         dlg.submitted.connect(self._item_submitted)
         dlg.finished.connect(lambda _r: self._item_dialog_closed(dlg))
@@ -505,6 +525,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self.viewer.selectionChanged.disconnect(dlg.picker.on_view_selection)
         except (RuntimeError, TypeError):
             pass
+        if hasattr(dlg, "set_location"):
+            try:
+                self.viewer.locationPicked.disconnect(dlg.set_location)
+            except (RuntimeError, TypeError):
+                pass
+        self.viewer.location_mode = False
+        self.viewer.show_pick_marker(None)
         if self._open_dialog is dlg:
             self._open_dialog = None
         self.viewer.highlight(None)
@@ -729,7 +756,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.scale_spin.blockSignals(False)
         self.scale_spin.setEnabled(self.deformed.isChecked())
         self.viewer.show_result(r, self.field_combo.currentText(), deformed=self.deformed.isChecked(),
-                                scale=self._scale, edges=self.edges_box.isChecked())
+                                scale=self._scale, edges=self.edges_box.isChecked(),
+                                colors=self.colors_combo.currentData(), minmax=self.minmax_box.isChecked())
 
     def _scale_changed(self, value: float) -> None:
         self._scale = value
@@ -746,6 +774,16 @@ class MainWindow(QtWidgets.QMainWindow):
         elif self.project.result_is_current:
             self.showing_results = True
             self.refresh()
+
+    def show_graph(self) -> None:
+        r = self.project.result
+        if r is None or not self.project.result_is_current:
+            QtWidgets.QMessageBox.information(self, "Graph", "Solve the model first.")
+            return
+        try:
+            GraphDialog(r, self).exec()
+        except Exception as exc:
+            self._error("Graph", exc)
 
     def show_report(self) -> None:
         r = self.project.result
