@@ -231,6 +231,7 @@ class Project:
         self.mesh_is_current = False
         self._mesh_only = False          # opened a .msh: no geometry to re-mesh
         self._stl_source: Path | None = None
+        self._stl_measures: tuple[float, float] | None = None
         self._preview = False
         self._counter = {"fixture": 0, "load": 0}
         self._fea_groups: list[tuple[int, int]] = []
@@ -301,6 +302,7 @@ class Project:
     def _make_stl_volume(self) -> None:
         """Turn an STL triangulation into selectable faces and a meshable volume."""
         gmsh = self._gmsh
+        self._stl_measures = self._stl_volume_and_area()
         gmsh.model.mesh.classifySurfaces(40 * math.pi / 180, True, True, math.pi)
         gmsh.model.mesh.createGeometry()
         surfaces = [t for _, t in gmsh.model.getEntities(2)]
@@ -312,6 +314,33 @@ class Project:
             gmsh.model.geo.synchronize()
         except Exception:
             gmsh.model.geo.synchronize()   # open surface: keep it as a surface model
+
+    def _stl_volume_and_area(self) -> tuple[float, float] | None:
+        """Volume and surface area of the merged STL triangulation (divergence theorem).
+
+        STL triangles carry outward normals, so sum(x0 . (x1 x x2)) / 6 is the enclosed volume.
+        Returns None if the surface does not look closed and consistently oriented.
+        """
+        gmsh = self._gmsh
+        try:
+            tags, xyz, _ = gmsh.model.mesh.getNodes()
+            _, tri = gmsh.model.mesh.getElementsByType(2)
+        except Exception:
+            return None
+        if len(tri) == 0:
+            return None
+        lookup = np.full(int(np.max(tags)) + 1, -1, dtype=np.int64)
+        lookup[np.asarray(tags, dtype=np.int64)] = np.arange(len(tags))
+        pts = np.asarray(xyz, dtype=float).reshape(-1, 3)
+        t = pts[lookup[np.asarray(tri, dtype=np.int64)].reshape(-1, 3)]
+        t = t - pts.mean(axis=0)                                  # better conditioning
+        cross = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+        area = 0.5 * float(np.linalg.norm(cross, axis=1).sum())
+        volume = abs(float(np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])).sum()) / 6.0)
+        lo, hi = pts.min(axis=0), pts.max(axis=0)
+        if area <= 0 or volume <= 0 or volume > 1.0001 * float(np.prod(hi - lo)):
+            return None
+        return volume, area
 
     def new_shape(self, kind: str, **params: float) -> None:
         """Create a simple test geometry (see :data:`SHAPES`)."""
@@ -396,10 +425,10 @@ class Project:
             else:
                 boundary = sum(gmsh.model.occ.getMass(1, t) for _, t in gmsh.model.getEntities(1))
         except Exception:
-            return None
+            return getattr(self, "_stl_measures", None)
         if inside > 0 and boundary > 0 and math.isfinite(inside / boundary):
             return float(inside), float(boundary)
-        return None
+        return getattr(self, "_stl_measures", None)
 
     def characteristic_thickness(self) -> float:
         """Typical thickness of the part's sections (mm).
@@ -426,7 +455,7 @@ class Project:
             ext = np.maximum((hi - lo)[: self.model_dim], 1e-12)
             m = (float(np.prod(ext)), 0.0)
         if self.model_dim == 3:
-            floor = (8.0 * m[0] / 60_000) ** (1.0 / 3.0)       # ~60k tetrahedra at most (solve time)
+            floor = (8.0 * m[0] / 25_000) ** (1.0 / 3.0)       # ~25k tetrahedra at most: first solve in ~1-3 min
         else:
             floor = (2.3 * m[0] / 100_000) ** 0.5             # ~100k triangles at most
         size = min(max(size, floor), self.size / 20.0)
@@ -761,7 +790,9 @@ class Project:
             try:
                 gmsh.option.setNumber("Mesh.MeshSizeMax", size)
                 gmsh.option.setNumber("Mesh.MeshSizeMin", 0)
-                gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12)
+                # elements per 2*pi of curvature; off for STL, whose facet edges look like sharp
+                # "curvature" and would refine holes and fillets far too much (3x the elements)
+                gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0 if self._stl_source is not None else 12)
                 if size_field is not None:     # adaptive: element sizes come from a background field
                     v = gmsh.view.add("fea_target_size")
                     for code, count, values in size_field:
@@ -781,7 +812,16 @@ class Project:
                     gmsh.option.setNumber("Mesh.Algorithm", 8)   # frontal-Delaunay for quads
                 gmsh.model.mesh.generate(self.model_dim)
                 if s.order > 1:
-                    gmsh.model.mesh.setOrder(s.order)
+                    # STL surfaces are flat facets: curving mid-side nodes onto them adds no accuracy
+                    # and folds elements at holes and fillets, so STL models get straight-sided
+                    # quadratic elements. CAD models (STEP, SLDPRT, ...) keep curved ones.
+                    straight = 1 if self._stl_source is not None else 0
+                    old = gmsh.option.getNumber("Mesh.SecondOrderLinear")
+                    gmsh.option.setNumber("Mesh.SecondOrderLinear", straight)
+                    try:
+                        gmsh.model.mesh.setOrder(s.order)
+                    finally:
+                        gmsh.option.setNumber("Mesh.SecondOrderLinear", old)
             except Exception as exc:
                 raise RuntimeError(f"meshing failed: {exc}") from exc
             finally:
@@ -804,12 +844,16 @@ class Project:
     def _repair_invalid_elements(self) -> None:
         """Fix elements that fold over (det J <= 0) right after meshing.
 
-        Curved second-order elements next to small or faceted surface features (typical
-        for STL files and after adaptive refinement) can turn inside out. First Gmsh's
-        high-order optimizer untangles them; if that is not enough, the mid-side nodes are
-        put on straight edges (straight-sided quadratic elements cannot fold). Linear
-        elements get Gmsh's standard mesh optimizer.
+        Curved second-order elements next to small or faceted surface features (holes,
+        fillets, STL facets, adaptive refinement) can turn inside out. The mid-side nodes of
+        each folded element are moved back to their straight-edge positions (a straight-sided
+        element cannot fold if its corners are valid), repeated a few times because moving a
+        shared node also changes the neighbours; if elements still fold, the whole mesh uses
+        straight-sided quadratic elements. Linear elements get Gmsh's standard optimizer.
+        (Gmsh's own high-order optimizer is not used: it can run for many minutes.)
         """
+        from ..elements import shape_functions
+        from ..mesh.element_types import element_type_from_name
         from ..solver import invalid_elements
 
         gmsh = self._gmsh
@@ -818,34 +862,67 @@ class Project:
             return
         n_bad = sum(len(v) for v in bad.values())
         order = max(b.order for b in self.mesh.domain_blocks())
-        steps = (["HighOrder", "HighOrderElastic"] if order > 1 else ["", "Netgen"])
-        for method in steps:
-            try:
-                gmsh.model.mesh.optimize(method)
-            except Exception:
-                continue
-            self._sync_groups()
-            self.mesh = from_gmsh_model()
-            if not invalid_elements(self.mesh):
-                self.mesh_repair_note = f"repaired {n_bad} folded element(s) (Gmsh {method or 'default'} optimizer)"
-                return
-        if order > 1:                      # last resort: straight-sided quadratic elements
-            saved = gmsh.option.getNumber("Mesh.SecondOrderLinear")
-            try:
-                gmsh.option.setNumber("Mesh.SecondOrderLinear", 1)
-                gmsh.model.mesh.setOrder(1)
-                gmsh.model.mesh.setOrder(order)
-            finally:
-                gmsh.option.setNumber("Mesh.SecondOrderLinear", saved)
-            self._sync_groups()
-            self.mesh = from_gmsh_model()
+        if order == 1:
+            for method in ("", "Netgen"):
+                try:
+                    gmsh.model.mesh.optimize(method)
+                except Exception:
+                    continue
+                self._sync_groups()
+                self.mesh = from_gmsh_model()
+                if not invalid_elements(self.mesh):
+                    self.mesh_repair_note = f"repaired {n_bad} inverted element(s) (Gmsh mesh optimizer)"
+                    return
             left = invalid_elements(self.mesh)
-            if not left:
-                self.mesh_repair_note = (f"{n_bad} curved element(s) folded over; used straight-sided quadratic "
-                                         "elements (mid-side nodes on straight edges)")
+            self.mesh_repair_note = (f"{sum(len(v) for v in left.values())} element(s) are still inverted - "
+                                     "try a different element size")
+            return
+
+        linear_name = {"triangle": "tri3", "quadrilateral": "quad4", "tetrahedron": "tet4",
+                       "hexahedron": "hex8", "prism": "wedge6"}
+        for _ in range(3):
+            for blk in self.mesh.domain_blocks():
+                rows = bad.get(blk.name)
+                if rows is None or blk.etype.family not in linear_name:
+                    continue
+                et = blk.etype
+                lin = element_type_from_name(linear_name[et.family])
+                nc = et.num_corner_nodes
+                local = np.asarray(et.local_coords, dtype=float)[nc:, : et.dim]
+                N_lin, _ = shape_functions(lin, local)                       # (higher nodes, corners)
+                corners = self.mesh.nodes[blk.connectivity[rows, :nc]]       # (e, nc, 3)
+                straight = np.einsum("hc,ecd->ehd", N_lin, corners)         # straight-edge positions
+                tags = self.mesh.node_tags[blk.connectivity[rows, nc:]]
+                for tag, xyz in zip(tags.ravel(), straight.reshape(-1, 3)):
+                    try:
+                        gmsh.model.mesh.setNode(int(tag), [float(v) for v in xyz], [])
+                    except Exception:
+                        pass
+            self.mesh = from_gmsh_model()
+            bad = invalid_elements(self.mesh)
+            if not bad:
+                self._sync_groups()
+                self.mesh = from_gmsh_model()
+                self.mesh_repair_note = (f"straightened {n_bad} folded curved element(s) "
+                                         "(mid-side nodes moved to straight edges)")
                 return
-            n_bad = sum(len(v) for v in left.values())
-        self.mesh_repair_note = f"{n_bad} element(s) are still inverted - try a different element size"
+        # last resort: straight-sided quadratic elements everywhere
+        saved = gmsh.option.getNumber("Mesh.SecondOrderLinear")
+        try:
+            gmsh.option.setNumber("Mesh.SecondOrderLinear", 1)
+            gmsh.model.mesh.setOrder(1)
+            gmsh.model.mesh.setOrder(order)
+        finally:
+            gmsh.option.setNumber("Mesh.SecondOrderLinear", saved)
+        self._sync_groups()
+        self.mesh = from_gmsh_model()
+        left = invalid_elements(self.mesh)
+        if not left:
+            self.mesh_repair_note = (f"{n_bad} curved element(s) folded over; used straight-sided quadratic "
+                                     "elements everywhere")
+        else:
+            self.mesh_repair_note = (f"{sum(len(v) for v in left.values())} element(s) are still inverted - "
+                                     "try a different element size")
 
     def _sync_groups(self) -> None:
         """(Re)create the physical groups for the domain, fixtures and loads."""
@@ -972,7 +1049,7 @@ class Project:
         if not criteria or not set(criteria) <= {"displacement", "energy", "stress"}:
             raise ValueError("criteria must be a non-empty subset of 'displacement', 'energy', 'stress'")
         if max_elements is None:
-            max_elements = 60_000 if self.model_dim == 3 else 40_000
+            max_elements = 40_000
         if self.mesh is None or not self.mesh_is_current or self.has_linear_elements():
             self.generate_mesh(replace(self.mesh_settings, order=2))
         t_char = self.characteristic_thickness()
@@ -1048,7 +1125,12 @@ class Project:
                 reason = f"element limit ({max_elements}) reached"
                 break
             t0 = time.perf_counter()
-            self.generate_mesh(size_field=size_field_data(res, sizes), size_limits=(h_min, h_max))
+            # Cap the size at the largest size requested: on curved walls some new mesh points lie
+            # just outside the old (faceted) mesh, where the size field has no value and Gmsh would
+            # otherwise fall back to a coarse default - making the "refined" mesh coarser.
+            largest = float(max(np.max(s) for s in sizes if len(s)))
+            self.generate_mesh(size_field=size_field_data(res, sizes),
+                               size_limits=(h_min, max(min(h_max, largest), h_min * 1.01)))
             self.mesh_note = f"{'adaptive' if adaptive else 'uniform'} refinement {k + 1}"
         if not self.result_is_current:
             self.solve()

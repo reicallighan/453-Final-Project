@@ -701,7 +701,7 @@ class ConvergenceDialog(QtWidgets.QDialog):
         self.max_el = QtWidgets.QSpinBox()
         self.max_el.setRange(1000, 2_000_000)
         self.max_el.setSingleStep(10_000)
-        self.max_el.setValue(60_000 if project.model_dim == 3 else 40_000)
+        self.max_el.setValue(40_000)
         self.c_disp = QtWidgets.QCheckBox("Max displacement")
         self.c_energy = QtWidgets.QCheckBox("Strain energy")
         self.c_stress = QtWidgets.QCheckBox("Max von Mises stress")

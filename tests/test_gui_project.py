@@ -365,3 +365,99 @@ def test_folded_quadratic_elements_are_repaired(project):
     project._repair_invalid_elements()
     assert not invalid_elements(project.mesh)                   # ... and the repair fixes it
     assert project.mesh_repair_note and "still inverted" not in project.mesh_repair_note
+
+
+def _plate_with_holes_files(tmp_path):
+    """A small block with two round through-holes, as STEP and as STL."""
+    import gmsh
+
+    gmsh.model.add("holes")
+    occ = gmsh.model.occ
+    box = occ.addBox(0, 0, 0, 200, 40, 10)
+    cyl = [occ.addCylinder(x, 20, -1, 0, 0, 12, 6) for x in (60, 140)]
+    occ.cut([(3, box)], [(3, c) for c in cyl])
+    occ.synchronize()
+    step = tmp_path / "holes.step"
+    gmsh.write(str(step))
+    gmsh.option.setNumber("Mesh.MeshSizeMax", 4)
+    gmsh.model.mesh.generate(2)
+    stl = tmp_path / "holes.stl"
+    gmsh.write(str(stl))
+    gmsh.model.mesh.clear()
+    return step, stl
+
+
+def test_parts_with_holes_mesh_without_folded_elements(project, tmp_path):
+    from fea.solver import invalid_elements
+
+    step, stl = _plate_with_holes_files(tmp_path)
+    counts = {}
+    for path in (step, stl):
+        project.open(path)
+        mesh = project.generate_mesh(MeshSettings(size=5))
+        assert "tet10" in mesh.element_types
+        assert not invalid_elements(mesh)
+        counts[path.suffix] = mesh.n_elements
+        lo, hi = project.bounding_box()
+        faces = project.entities(2)
+        project.add_fixture(2, [e.tag for e in faces if abs(e.centroid[0] - lo[0]) < 1e-3])
+        project.add_load("force", 2, [e.tag for e in faces if abs(e.centroid[0] - hi[0]) < 1e-3], 100, (0, 0, -1))
+        project.set_material(get_material("A36"))
+        r = project.solve()
+        assert r.displacement[:, 2].min() < 0
+    # STL: no curvature over-refinement at the faceted holes (similar element count to STEP)
+    assert counts[".stl"] < 2.0 * counts[".step"]
+
+
+def test_stl_uses_straight_sided_quadratic_elements(project, tmp_path):
+    _, stl = _plate_with_holes_files(tmp_path)
+    project.open(stl)
+    mesh = project.generate_mesh(MeshSettings(size=3, order=2))
+    blk = mesh.block("tet10")
+    corners = mesh.nodes[blk.connectivity[:, :4]]
+    mids = mesh.nodes[blk.connectivity[:, 4:]]
+    # Gmsh tet10 edge order: (0,1) (1,2) (2,0) (3,0) (3,2) (3,1)
+    pairs = [(0, 1), (1, 2), (2, 0), (3, 0), (3, 2), (3, 1)]
+    expected = np.stack([(corners[:, a] + corners[:, b]) / 2 for a, b in pairs], axis=1)
+    np.testing.assert_allclose(mids, expected, atol=1e-9)
+
+
+def test_stl_gets_same_thickness_and_size_as_step(project, tmp_path):
+    step, stl = _plate_with_holes_files(tmp_path)
+    project.open(step)
+    v_step, a_step = project._measures()
+    t_step, h_step = project.characteristic_thickness(), project.default_mesh_size()
+    project.open(stl)
+    v_stl, a_stl = project._measures()                       # from the STL triangles
+    assert v_stl == pytest.approx(v_step, rel=0.02) and a_stl == pytest.approx(a_step, rel=0.02)
+    assert project.characteristic_thickness() == pytest.approx(t_step, rel=0.02)
+    assert project.default_mesh_size() == pytest.approx(h_step, rel=0.05)
+
+
+@pytest.mark.slow
+def test_adaptive_refinement_keeps_refining_on_curved_part_with_hole(project, tmp_path):
+    import gmsh
+
+    gmsh.model.add("tube")
+    occ = gmsh.model.occ
+    outer = occ.addCylinder(0, 0, 0, 60, 0, 0, 10)
+    inner = occ.addCylinder(-1, 0, 0, 62, 0, 0, 7)
+    tube, _ = occ.cut([(3, outer)], [(3, inner)])
+    hole = occ.addCylinder(30, 0, -12, 0, 0, 24, 2.5)
+    occ.cut(tube, [(3, hole)])
+    occ.synchronize()
+    path = tmp_path / "tube.step"
+    gmsh.write(str(path))
+    project.open(path)
+
+    def ends(x):
+        return [t for _, t in gmsh.model.getEntitiesInBoundingBox(x - 1e-3, -11, -11, x + 1e-3, 11, 11, 2)]
+
+    project.add_fixture(2, ends(0))
+    project.add_load("force", 2, ends(60), 1000, (1, 0, 0))
+    project.set_material(get_material("A36"))
+    project.generate_mesh(MeshSettings(size=3))
+    st = project.run_convergence(max_iterations=3, max_elements=12_000, tolerance=0.001)
+    counts = [s.n_elements for s in st.steps]
+    assert all(b > a for a, b in zip(counts, counts[1:])), counts   # never coarser on curved walls
+    assert all(s.max_displacement > 0 for s in st.steps)

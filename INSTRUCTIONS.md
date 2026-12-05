@@ -60,7 +60,10 @@ box shows what is still missing (yellow ⚠) before you can solve.
     SolidWorks to convert the part in the background (10–60 s), and your file is not changed.
     Without SolidWorks: in SolidWorks use *File → Save As → STEP AP214*.
   - **STL** (`.stl`): works, but STL files have no units (the app assumes mm) and flat sides may
-    be split into several faces.
+    be split into several faces. In an STL, holes and fillets are made of flat facets: fine for
+    displacements, but the peak stress at a hole or fillet comes out too high and keeps rising
+    as the mesh is refined. **For stresses at holes and fillets, open the `.sldprt` or a STEP
+    file instead.**
   - **Gmsh files** (`.geo`, `.msh`).
 - **New shape...** makes a rectangle or plate with hole (2D), or a box or cylinder (3D), with
   your dimensions. It's good for quick checks against hand calculations.
@@ -159,6 +162,10 @@ the table and graphs above, and the model shows the finest mesh's result.
   singularity*. It keeps rising as the mesh gets finer, in every FEA program. The convergence
   study detects this and tells you. Report the stress a little away from those spots, or in
   the middle of a span.
+- **Holes and fillets are real stress concentrations; they converge.** The convergence study
+  refines around them, and their peak stress settles (e.g. a plate with a hole settles at the
+  textbook value, Kt ≈ 2.5 on the net section). This holds for STEP / SolidWorks geometry with
+  truly round holes; see the STL note in §3.1.
 - **Comparing with SolidWorks:** use the same force type (Total / Per item), material and
   fixtures. Displacements should then agree to within about 1 %. On our test beam they matched
   to 4 digits: 5.735 mm in both. Peak stresses at the fixed end will not match, for the reason
@@ -191,7 +198,10 @@ STEP, IGES and SolidWorks parts are read in mm automatically. **Keep STL files i
 | Results look far too stiff | You are probably on **Linear** elements. Mesh with **Quadratic**. |
 | Results differ from SolidWorks by 2× | Check SolidWorks' **Total vs Per item** force setting. |
 | Huge peak stress at a corner | A stress singularity (see §4). Read the stress away from the corner. |
-| Solve is slow | Larger element size, or fewer convergence iterations. 3D parts with more than 60k elements take minutes. |
+| Solve is slow | The automatic mesh keeps 3D parts to about 25k elements (a solve takes 1–3 min). Finer meshes and convergence studies near their 40k-element limit can take 10+ min per solve. Use a larger element size or fewer iterations. |
+| Long run stopped making progress | Windows went to sleep and paused it. For long convergence studies keep the PC plugged in and turn sleep off. |
+| "element ... is inverted or degenerate" | Curved elements folded at a hole or fillet. The app now repairs these automatically after meshing (the Checks panel says so). If it still appears, mesh with a slightly different element size. |
+| High stress at a hole in an STL model that keeps rising | Expected: the STL hole is made of flat facets. Use the `.sldprt` or a STEP file for stresses at holes. |
 
 ## 7. Not done yet
 
