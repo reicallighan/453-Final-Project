@@ -9,7 +9,7 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..materials import MATERIAL_LIBRARY, STRESS_UNITS, Material
-from .project import DIM_NAMES, SHAPES, Fixture, Load, MeshSettings, Project
+from .project import DIM_NAMES, SHAPES, Fixture, Load, MeshSettings, Project, SplitLine
 
 _HELP_STYLE = "color: #5a5f66;"
 
@@ -466,6 +466,129 @@ class LoadDialog(_ItemDialog):
         return self.project.make_load(kind, checked[0], checked[1], self.magnitude.value(),
                                       None if kind == "pressure" else vec, name,
                                       self.distribution.currentData()), self.old
+
+
+class SplitLineDialog(_ItemDialog):
+    """Add or edit a split line: divide faces (2D: edges) with a plane or a circle."""
+
+    locationModeChanged = QtCore.Signal(bool)
+    pick_prompt = "Click the point on the part that the split line goes through."
+
+    KINDS = [("Plane (straight cut across the faces)", "plane"), ("Circle (round patch on a face)", "circle")]
+    NORMALS = [("X", (1.0, 0.0, 0.0)), ("Y", (0.0, 1.0, 0.0)), ("Z", (0.0, 0.0, 1.0)), ("Custom vector", None)]
+
+    def __init__(self, project: Project, split: SplitLine | None = None, selection=None, parent=None) -> None:
+        super().__init__(project, "Edit split line" if split else "Add split line", parent)
+        self.old = split
+        nd = project.ndim
+        self.name = QtWidgets.QLineEdit(split.name if split else "")
+        self.name.setPlaceholderText("automatic")
+        self.kind = QtWidgets.QComboBox()
+        for label, key in self.KINDS:
+            self.kind.addItem(label, key)
+        self.normal = QtWidgets.QComboBox()
+        for label, vec in self.NORMALS:
+            if nd == 2 and vec is not None and vec[2] != 0:
+                continue
+            self.normal.addItem(f"{label}  (plane {label} = ...)" if vec else label, vec)
+        self.custom = [_spin(v, decimals=4) for v in (1.0, 0.0, 0.0)][:nd]
+        self.custom_widget = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(self.custom_widget)
+        row.setContentsMargins(0, 0, 0, 0)
+        for axis, sp in zip("xyz", self.custom):
+            row.addWidget(QtWidgets.QLabel(axis))
+            row.addWidget(sp)
+        lo, hi = project.bounding_box()
+        mid = (lo + hi) / 2
+        self.point = [_spin(float(v), decimals=4) for v in mid][:nd]
+        self.point_widget = QtWidgets.QWidget()
+        prow = QtWidgets.QHBoxLayout(self.point_widget)
+        prow.setContentsMargins(0, 0, 0, 0)
+        for axis, sp in zip("xyz", self.point):
+            prow.addWidget(QtWidgets.QLabel(axis))
+            prow.addWidget(sp)
+        self.pick_btn = QtWidgets.QPushButton("Pick on model")
+        self.pick_btn.setCheckable(True)
+        self.pick_btn.setToolTip("Then click the spot on the part in the 3D view")
+        self.pick_btn.toggled.connect(self.locationModeChanged.emit)
+        prow.addWidget(self.pick_btn)
+        self.radius = _spin(max(round(float(project.size) / 20, 2), 0.01), minimum=1e-6, decimals=4, suffix=" mm")
+        self.form.addRow("Name", self.name)
+        self.form.addRow("Type", self.kind)
+        self.form.addRow("Plane normal", self.normal)
+        self.form.addRow("", self.custom_widget)
+        self.form.addRow("Through point", self.point_widget)
+        self.form.addRow("Radius", self.radius)
+        self.info = _help("")
+        self.picker = EntityPicker(project, project.allowed_dims("split"))
+        self.kind.currentIndexChanged.connect(self._kind_changed)
+        self.normal.currentIndexChanged.connect(self._kind_changed)
+        if split:
+            self.kind.setCurrentIndex([k for _, k in self.KINDS].index(split.kind))
+            for sp, v in zip(self.point, split.point):
+                sp.setValue(v)
+            if split.normal is not None:
+                i = next((i for i in range(self.normal.count()) if self.normal.itemData(i) is not None
+                          and np.allclose(self.normal.itemData(i), split.normal)), self.normal.count() - 1)
+                self.normal.setCurrentIndex(i)
+                for sp, v in zip(self.custom, split.normal):
+                    sp.setValue(v)
+            if split.radius:
+                self.radius.setValue(split.radius)
+            tags = project.split_entities(split)
+            if tags:
+                self.picker.set_checked(split.dim, tags)
+        elif selection and selection[1] and selection[0] in self.picker.dims:
+            self.picker.set_checked(*selection)
+        self._kind_changed()
+        boundary = DIM_NAMES[project.model_dim - 1].lower() + "s"
+        self._finish_layout(self.picker, f"Select the {boundary} to split: click them in the 3D view "
+                                         "(Ctrl+click for several) or tick them in the list.")
+        self.layout().insertWidget(1, self.info)
+
+    def _kind_changed(self, *_args) -> None:
+        kind = self.kind.currentData()
+        plane = kind == "plane"
+        self.form.setRowVisible(self.normal, plane)
+        self.form.setRowVisible(self.custom_widget, plane and self.normal.currentData() is None)
+        self.form.setRowVisible(self.radius, not plane)
+        self.form.labelForField(self.point_widget).setText("Through point" if plane else "Centre")
+        two_d = self.project.model_dim == 2
+        if plane:
+            vec = self.normal.currentData()
+            which = ("the plane " + "XYZ"[int(np.argmax(vec))] + " = (that coordinate of the point)") if vec else \
+                "the plane through the point, square to the vector"
+            self.info.setText(f"Divides the selected {'edges' if two_d else 'faces'} where {which} crosses "
+                              "them, so a fixture or load can go on one part only. Use 'Pick on model' to "
+                              "click where the cut should go.")
+        else:
+            self.info.setText("Splits the selected edges where a circle (centre, radius) crosses them." if two_d
+                              else "Cuts a round patch (centre, radius) out of the selected face, e.g. the "
+                                   "footprint of a load pad or bolt head. The circle lies square to the "
+                                   "face at its centre; pick the centre on the face.")
+
+    def set_location(self, x: float, y: float, z: float) -> None:
+        for sp, v in zip(self.point, (x, y, z)):
+            sp.setValue(v)
+        self.pick_btn.setChecked(False)
+
+    def done(self, result: int) -> None:
+        if self.pick_btn.isChecked():
+            self.pick_btn.setChecked(False)
+        super().done(result)
+
+    def _build(self):
+        checked = self.picker.checked()
+        if not checked or not checked[1]:
+            raise ValueError(_nothing_selected(self.picker.dims))
+        kind = self.kind.currentData()
+        normal = self.normal.currentData()
+        if kind == "plane" and normal is None:
+            normal = tuple(sp.value() for sp in self.custom)
+        name = self.name.text().strip() or (self.old.name if self.old else None)
+        return self.project.make_split_line(kind, checked[0], checked[1], tuple(sp.value() for sp in self.point),
+                                            normal if kind == "plane" else None,
+                                            self.radius.value() if kind == "circle" else None, name), self.old
 
 
 # ---------------------------------------------------------------------------

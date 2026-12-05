@@ -3,6 +3,7 @@
 A :class:`Project` owns a Gmsh session and holds:
 
 * the geometry (opened from a file or built as a simple shape),
+* split lines that divide faces (3D) or edges (2D) so supports and loads can act on part of one,
 * fixtures and loads attached to geometric entities (points, edges, faces),
 * the assigned material, 2D thickness and plane stress/strain choice,
 * mesh settings and the resulting :class:`~fea.mesh.Mesh`.
@@ -16,6 +17,8 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
+import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -26,11 +29,14 @@ from ..materials import Material
 from ..mesh.gmsh_io import from_gmsh_model
 from ..mesh.mesh import Mesh
 from ..solver import StaticResult, solve_static
+from . import split_lines as _split
+from .split_lines import SplitLine
 
 __all__ = [
     "Project",
     "Fixture",
     "Load",
+    "SplitLine",
     "MeshSettings",
     "EntityInfo",
     "DisplayData",
@@ -249,6 +255,10 @@ class Project:
         self.model_dim = 0
         self.fixtures: list[Fixture] = []
         self.loads: list[Load] = []
+        self.split_lines: list[SplitLine] = []
+        self.geometry_note = ""          # what the last split-line change did to fixtures / loads
+        self._base_geometry: Path | None = None   # BREP of the geometry before any split line
+        self._tmpdir: str | None = None
         self.material: Material | None = None
         self.thickness = 1.0
         self.plane = "stress"            # 2D: "stress" or "strain"
@@ -259,7 +269,7 @@ class Project:
         self._stl_source: Path | None = None
         self._stl_measures: tuple[float, float] | None = None
         self._preview = False
-        self._counter = {"fixture": 0, "load": 0}
+        self._counter = {"fixture": 0, "load": 0, "split": 0}
         self._fea_groups: list[tuple[int, int]] = []
         self.gravity_on = False
         self.gravity_direction: tuple[float, float, float] | None = None   # None: -y (2D) / -z (3D)
@@ -273,6 +283,7 @@ class Project:
 
     def close(self) -> None:
         """Finalize the Gmsh session (if this project started it)."""
+        self._drop_tmpdir()
         if self._owns_session and self._gmsh.isInitialized():
             self._gmsh.finalize()
 
@@ -396,8 +407,14 @@ class Project:
         dims = ", ".join(f"{v:g}" for v in values.values())
         self._finish_load(f"{label.split(' (')[0]} {dims}", None)
 
+    def _drop_tmpdir(self) -> None:
+        if getattr(self, "_tmpdir", None):
+            shutil.rmtree(self._tmpdir, ignore_errors=True)
+            self._tmpdir = None
+
     def _begin_new_model(self) -> None:
         keep_custom = self.custom_materials
+        self._drop_tmpdir()
         self._reset()
         self.custom_materials = keep_custom
         self._gmsh.clear()
@@ -527,7 +544,7 @@ class Project:
         boundary = self.model_dim - 1
         if what == "fixture":
             return list(range(0, self.model_dim))
-        if what in ("roller", "hinge"):
+        if what in ("roller", "hinge", "split"):
             return [boundary]
         if what == "force":
             return [0, boundary]
@@ -675,18 +692,201 @@ class Project:
         return load
 
     def replace_item(self, old, new) -> None:
-        """Replace a fixture or load (after editing)."""
+        """Replace a fixture, load or split line (after editing)."""
+        if isinstance(old, SplitLine):
+            self._rebuild_geometry([new if s is old else s for s in self.split_lines])
+            return
         items = self.fixtures if isinstance(old, Fixture) else self.loads
         items[items.index(old)] = new
         self._changed()
 
     def remove_item(self, item) -> None:
+        if isinstance(item, SplitLine):
+            self._rebuild_geometry([s for s in self.split_lines if s is not item])
+            return
         (self.fixtures if isinstance(item, Fixture) else self.loads).remove(item)
         self._changed()
 
     def add_item(self, item) -> None:
-        """Add an already-built Fixture or Load (from :meth:`make_fixture` / :meth:`make_load`)."""
+        """Add an already-built Fixture, Load or SplitLine (from the ``make_*`` methods)."""
+        if isinstance(item, SplitLine):
+            self._apply_split(item)
+            return
         (self.fixtures if isinstance(item, Fixture) else self.loads).append(item)
+        self._changed()
+
+    # ------------------------------------------------------------------ split lines
+    def split_unavailable_reason(self) -> str | None:
+        """Why split lines cannot be used on this model (None if they can)."""
+        if not self.has_model:
+            return "open or create a model first"
+        if self._mesh_only:
+            return "a .msh file has no geometry to split"
+        if self._stl_source is not None:
+            return ("an STL file is a triangle mesh, not CAD geometry, so its faces cannot be split; "
+                    "open the part as STEP or .sldprt")
+        if not self._gmsh.model.occ.getEntities(self.model_dim):
+            return "split lines need OpenCASCADE geometry (STEP, IGES, SolidWorks part or New shape)"
+        return None
+
+    def make_split_line(self, kind: str, dim: int, tags, point, normal=None, radius: float | None = None,
+                        name: str | None = None) -> SplitLine:
+        """Build (and check) a split line on the selected faces (3D) / edges (2D).
+
+        kind "plane": the faces are divided where the plane through ``point`` with ``normal``
+        crosses them (2D: the edges are split where that line crosses them).
+        kind "circle": a round patch of ``radius`` (mm) centred at ``point`` is cut out of the
+        faces; its axis is the face normal at the centre (2D: the circle splits the edges).
+        """
+        reason = self.split_unavailable_reason()
+        if reason:
+            raise ValueError(reason)
+        kind = kind.lower()
+        if kind not in _split.KINDS:
+            raise ValueError(f"unknown split line type {kind!r}; use 'plane' or 'circle'")
+        tags = self._check_entities(dim, tags, self.allowed_dims("split"), "split line")
+        pt = np.zeros(3)
+        pt[: len(point)] = np.asarray(point, dtype=float)[:3]
+        if not np.all(np.isfinite(pt)):
+            raise ValueError("the point must be a number in x, y and z")
+        nrm = None
+        rad = None
+        if kind == "plane":
+            if normal is None:
+                raise ValueError("choose the plane's normal direction")
+            n = np.zeros(3)
+            n[: len(normal)] = np.asarray(normal, dtype=float)[:3]
+            if self.model_dim == 2:
+                if np.linalg.norm(n[:2]) < 1e-12:
+                    raise ValueError("in a 2D model the split plane must cross the x-y plane (normal X or Y)")
+                n[2] = 0.0
+            nrm = tuple(float(v) for v in _split._unit(n))
+        else:
+            rad = float(radius) if radius is not None else 0.0
+            if not (math.isfinite(rad) and rad > 0):
+                raise ValueError("the circle radius must be positive")
+            if rad >= self.size:
+                raise ValueError("the circle is bigger than the part")
+        if self.model_dim == 2:
+            pt[2] = 0.0
+        self._ensure_preview()
+        snap = _split.snapshot(self._gmsh, self.model_dim - 1, self.size)
+        anchors = _split.anchor_points(snap, dim, tags)
+        return SplitLine(name or self._next_name("split", "Split"), kind, dim, anchors,
+                         tuple(float(v) for v in pt), nrm, rad)
+
+    def add_split_line(self, kind: str, dim: int, tags, point, normal=None, radius: float | None = None,
+                       name: str | None = None) -> SplitLine:
+        """Split faces / edges (see :meth:`make_split_line`); fixtures and loads on a face that
+        is split stay on all of its pieces."""
+        s = self.make_split_line(kind, dim, tags, point, normal, radius, name)
+        self._apply_split(s)
+        return s
+
+    def split_entities(self, split: SplitLine) -> list[int]:
+        """Current faces / edges at the split line's anchor points (for highlighting)."""
+        self._ensure_preview()
+        snap = _split.snapshot(self._gmsh, split.dim, self.size)
+        return _split.entities_at(snap, split.dim, split.anchors)
+
+    def _imprint(self, split: SplitLine, snap) -> None:
+        targets = _split.entities_at(snap, split.dim, split.anchors)
+        if not targets:
+            raise ValueError(f"{split.name}: the selected faces / edges are no longer there")
+        axis = None
+        if split.kind == "circle":
+            if self.model_dim == 2:
+                axis = (0.0, 0.0, 1.0)
+            elif split.normal is not None:
+                axis = split.normal
+            else:            # face normal at the centre, on the selected face nearest to it
+                near = _split.entities_at(snap, split.dim, [split.point])
+                face = near[0] if near and near[0] in targets else targets[0]
+                axis = _split.face_normal(self._gmsh, face, split.point)
+        lo, hi = self.bounding_box()
+        reach = 2.0 * self.size + float(np.linalg.norm(np.asarray(split.point) - (lo + hi) / 2))
+        _split.imprint(self._gmsh, split, targets, self.model_dim, reach, axis)
+
+    def _save_base_geometry(self) -> None:
+        if self._base_geometry is None:
+            self._tmpdir = self._tmpdir or tempfile.mkdtemp(prefix="megn453-fea-")
+            path = Path(self._tmpdir) / "base.brep"
+            self._gmsh.write(str(path))
+            self._base_geometry = path
+
+    def _apply_split(self, split: SplitLine) -> None:
+        reason = self.split_unavailable_reason()
+        if reason:
+            raise ValueError(reason)
+        self._ensure_preview()
+        self._save_base_geometry()
+        old = _split.snapshot(self._gmsh, self.model_dim - 1, self.size)
+        try:
+            self._imprint(split, old)
+        except _split.SplitMissed:
+            raise
+        except Exception:
+            # put the geometry back exactly as it was (the imprint may have touched it)
+            self._rebuild_geometry(list(self.split_lines), quiet=True)
+            raise
+        self.split_lines.append(split)
+        self._geometry_changed(old)
+
+    def _rebuild_geometry(self, splits: list[SplitLine], quiet: bool = False) -> None:
+        """Re-create the geometry from before the first split line and apply ``splits``."""
+        if self._base_geometry is None:
+            if splits:
+                raise RuntimeError("no saved geometry to rebuild from")
+            return
+        gmsh = self._gmsh
+        self._ensure_preview()
+        old = _split.snapshot(gmsh, self.model_dim - 1, self.size)
+        gmsh.clear()
+        gmsh.model.add("fea")
+        self._fea_groups = []
+        gmsh.merge(str(self._base_geometry))
+        applied, skipped = [], []
+        for s in splits:
+            gmsh.model.mesh.clear()
+            self._ensure_preview()
+            snap = _split.snapshot(gmsh, self.model_dim - 1, self.size)
+            try:
+                self._imprint(s, snap)
+                applied.append(s)
+            except ValueError:
+                skipped.append(s.name)
+        self.split_lines = applied
+        self._geometry_changed(old)
+        if skipped and not quiet:
+            self.geometry_note = (self.geometry_note + "; " if self.geometry_note else "") + \
+                f"could not re-apply {', '.join(skipped)} (removed)"
+
+    def _geometry_changed(self, old) -> None:
+        """After a split: new preview, and fixtures / loads moved onto the new entities."""
+        gmsh = self._gmsh
+        gmsh.model.mesh.clear()
+        self.mesh = None
+        self.mesh_is_current = False
+        self.mesh_note = ""
+        self.mesh_repair_note = ""
+        self._ensure_preview()
+        new = _split.snapshot(gmsh, self.model_dim - 1, self.size)
+        maps = {d: _split.match(old, new, d) for d in range(self.model_dim)}
+        dropped = []
+
+        def moved(item):
+            if getattr(item, "location", None) is not None:
+                return item
+            tags = _split.remap(maps, item.dim, item.tags)
+            if not tags:
+                dropped.append(item.name)
+                return None
+            return item if tags == tuple(item.tags) else replace(item, tags=tags)
+
+        self.fixtures = [f for f in map(moved, self.fixtures) if f is not None]
+        self.loads = [ld for ld in map(moved, self.loads) if ld is not None]
+        self.geometry_note = (f"removed {', '.join(dropped)}: its faces / edges no longer exist"
+                              if dropped else "")
         self._changed()
 
     def _changed(self) -> None:

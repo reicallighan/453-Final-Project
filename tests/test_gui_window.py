@@ -334,3 +334,61 @@ def test_result_colors_minmax_and_graph(window, app, monkeypatch):
     g.stat.setCurrentIndex(g.stat.findData("mean"))
     assert g.curve()[1].size == pos.size
     g.close()
+
+
+def test_split_line_dialog_and_sidebar(window, app, monkeypatch):
+    p = window.project
+    p.new_shape("box", length=100, width=40, height=20)
+    window._after_model_loaded()
+    top = [e.tag for e in p.entities(2) if abs(e.centroid[2] - 20) < 1e-6]
+    window.viewer.set_selection(2, top, emit=True)
+    window.add_split_line()
+    dlg = window._open_dialog
+    assert dlg.picker.checked() == (2, top)
+    assert dlg.form.isRowVisible(dlg.normal) and not dlg.form.isRowVisible(dlg.radius)
+    dlg.pick_btn.setChecked(True)
+    assert window.viewer.location_mode
+    window.viewer.locationPicked.emit(40.0, 20.0, 20.0)
+    assert [s.value() for s in dlg.point] == [40.0, 20.0, 20.0] and not window.viewer.location_mode
+    dlg._submit()
+    app.processEvents()
+    assert [s.describe() for s in p.split_lines] == ["Plane X = 40 on 1 face"]
+    assert len(p.entities(2)) == 7
+    tree = [window.tree.topLevelItem(i).text(0) for i in range(window.tree.topLevelItemCount())]
+    assert "Split lines (1)" in tree
+    # a circle that misses the face: a warning, nothing changes
+    errors = []
+    monkeypatch.setattr(type(window), "_error", lambda self, title, exc: errors.append(str(exc)))
+    right = [e.tag for e in p.entities(2) if abs(e.centroid[2] - 20) < 1e-6 and e.centroid[0] > 40]
+    window.viewer.set_selection(2, right, emit=True)
+    window.add_split_line()
+    dlg = window._open_dialog
+    dlg.kind.setCurrentIndex(dlg.kind.findData("circle"))
+    assert dlg.form.isRowVisible(dlg.radius) and not dlg.form.isRowVisible(dlg.normal)
+    for s, v in zip(dlg.point, (500.0, 20.0, 20.0)):
+        s.setValue(v)
+    dlg._submit()
+    app.processEvents()
+    assert errors and "does not cross" in errors[0] and len(p.split_lines) == 1
+    # delete from the sidebar
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", lambda *a, **k: QtWidgets.QMessageBox.Yes)
+    window.remove_item(p.split_lines[0])
+    app.processEvents()
+    assert not p.split_lines and len(p.entities(2)) == 6
+
+
+def test_split_line_unavailable_for_mesh_files(window, monkeypatch, tmp_path):
+    import gmsh
+
+    window.project.new_shape("box")
+    window.project.generate_mesh(MeshSettings(size=5, order=1))
+    msh = tmp_path / "part.msh"
+    gmsh.option.setNumber("Mesh.SaveAll", 1)
+    gmsh.write(str(msh))
+    gmsh.option.setNumber("Mesh.SaveAll", 0)
+    window.project.open(msh)
+    window._after_model_loaded()
+    shown = []
+    monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *a, **k: shown.append(a[2]))
+    window.add_split_line()
+    assert shown and ".msh" in shown[0] and window._open_dialog is None

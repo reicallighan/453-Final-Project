@@ -69,6 +69,7 @@ python -m fea app part.step            &REM open a model directly
 | **Open...** | STEP / IGES / BREP, SolidWorks `.sldprt`, STL, Gmsh `.geo` or `.msh` |
 | **New shape...** | rectangle or plate with hole (2D, x-y plane), box or cylinder (3D) |
 | **Select: Faces / Edges / Points** | what a click in the 3D view selects. Ctrl+click adds or removes, and clicking empty space clears |
+| **Split line** | divide faces (2D: edges) with a **plane** or a **circle** so a fixture or load can act on part of a face, like a SolidWorks split line. Existing fixtures and loads follow the pieces; deleting or editing a split line rebuilds the geometry from before the first split |
 | **Add fixture** | **Fixed** in all directions or only in chosen X/Y/Z directions; **Roller / slider** (no motion through a face of any orientation, flat or curved, free to slide along it); **Pin / hinge** on a round hole (rotates about the hole's axis, optionally no sliding along it) |
 | **Add load** | **Force** (N with a direction; **Total** = shared by the selection, **Per item** = each selected point/edge/face gets the full force, like SolidWorks), **Pressure** (MPa, normal to the surface, + pushes in), **Traction** (MPa, with a direction) or **Moment** (N·mm about an axis; 2D: ±Z). A force can also act at **any point on the part**: click it in the view (*Pick on model*) or type x, y, z |
 | **Material library** | the built-in materials table (MPa / GPa / psi / ksi), add your own, assign one to the model |
@@ -88,7 +89,11 @@ mark where the shown field is largest and smallest, with values and coordinates 
 **Graph...** plots any field along X, Y or Z (e.g. a beam's deflection curve), with CSV export.
 
 How it works: fixtures and loads are attached to the geometry's faces, edges and
-points. When you mesh, the app turns each one into a Gmsh physical group, so the mesh
+points. Split lines (`fea/gui/split_lines.py`) imprint the plane / circle on the selected
+OpenCASCADE faces with `occ.fragment`: the cut curves are found on a copy of the faces, then
+fragmented into the solid, so the faces split but the solid does not. Entity numbers change
+when the geometry changes, so fixtures and loads are moved by geometry: points on each new face
+are matched against the old surface triangulation (and the other way round, for merges). When you mesh, the app turns each one into a Gmsh physical group, so the mesh
 carries the node and element sets. `Project.build_load_case()` (in `fea/gui/project.py`)
 turns them into a `LoadCase` for the solver.
 

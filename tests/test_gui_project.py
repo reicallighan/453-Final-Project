@@ -538,3 +538,110 @@ def test_point_load_at_any_location(project):
     np.testing.assert_allclose(r.reactions.sum(axis=0), (0, 0, 500), atol=1e-6)
     with pytest.raises(ValueError):
         project.add_point_load((60.0, 20.0, 20.0), 500.0, (0, 0, 0))
+
+
+# --------------------------------------------------------------------------- split lines
+def top_faces(project, z=20.0):
+    return [e for e in project.entities(2) if abs(e.centroid[2] - z) < 1e-6]
+
+
+def test_split_line_plane_keeps_loads_on_both_halves(project):
+    project.new_shape("box", length=100, width=40, height=20)
+    project.add_fixture(2, faces_at(project, 0, 0.0))
+    top = [e.tag for e in top_faces(project)]
+    project.add_load("pressure", 2, top, 1.0)
+    s = project.add_split_line("plane", 2, top, (50, 0, 0), (1, 0, 0))
+    assert s.describe() == "Plane X = 50 on 1 face"
+    halves = top_faces(project)
+    assert len(project.entities(3)) == 1                          # still one solid
+    assert sorted(round(e.measure) for e in halves) == [2000, 2000]
+    assert sorted(project.loads[0].tags) == sorted(e.tag for e in halves)
+    assert project.fixtures[0].tags == tuple(faces_at(project, 0, 0.0))
+    assert project.split_lines == [s] and project.geometry_note == ""
+
+
+def test_split_line_circle_patch_and_solve(project):
+    project.new_shape("box", length=100, width=40, height=20)
+    project.add_fixture(2, faces_at(project, 2, 0.0))
+    top = [e.tag for e in top_faces(project)]
+    project.add_split_line("circle", 2, top, (60, 20, 20), radius=8)
+    patch = min(top_faces(project), key=lambda e: e.measure)
+    assert patch.measure == pytest.approx(np.pi * 64, rel=1e-6)
+    assert sum(e.measure for e in top_faces(project)) == pytest.approx(4000, rel=1e-9)
+    project.add_load("pressure", 2, [patch.tag], 2.0)
+    project.set_material(get_material("A36"))
+    project.generate_mesh(MeshSettings(size=4, order=2))
+    r = project.solve()
+    assert r.applied.sum(axis=0)[2] == pytest.approx(-2.0 * np.pi * 64, rel=2e-3)
+    assert r.checks["global"] < 1e-9
+
+
+def test_split_line_that_misses_changes_nothing(project):
+    project.new_shape("box", length=100, width=40, height=20)
+    top = [e.tag for e in top_faces(project)]
+    project.generate_mesh(MeshSettings(size=10, order=1))
+    with pytest.raises(ValueError, match="does not cross"):
+        project.add_split_line("plane", 2, top, (500, 0, 0), (1, 0, 0))
+    assert len(project.entities(2)) == 6 and not project.split_lines
+    assert project.mesh is not None and project.mesh_is_current      # mesh kept
+    with pytest.raises(ValueError, match="radius"):
+        project.make_split_line("circle", 2, top, (50, 20, 20), radius=0)
+    with pytest.raises(ValueError, match="faces"):
+        project.make_split_line("plane", 1, [1], (50, 0, 0), (1, 0, 0))
+
+
+def test_delete_and_edit_split_lines(project):
+    project.new_shape("box", length=100, width=40, height=20)
+    top = [e.tag for e in top_faces(project)]
+    s1 = project.add_split_line("plane", 2, top, (50, 0, 0), (1, 0, 0))
+    right = [e.tag for e in top_faces(project) if e.centroid[0] > 50]
+    s2 = project.add_split_line("circle", 2, right, (75, 20, 20), radius=5)
+    patch = min(top_faces(project), key=lambda e: e.measure)
+    left = [e.tag for e in top_faces(project) if e.centroid[0] < 50]
+    project.add_load("pressure", 2, [patch.tag], 1.0)
+    project.add_fixture(2, left)
+    # move the plane: rebuilt from the original geometry, the patch and its load survive
+    s1b = project.make_split_line("plane", 2, [project.split_entities(s1)[0]], (30, 0, 0), (1, 0, 0), name="Split-1")
+    project.replace_item(s1, s1b)
+    assert [s.name for s in project.split_lines] == ["Split-1", "Split-2"]
+    assert sorted(round(e.measure, 2) for e in top_faces(project)) == [78.54, 1200.0, 2721.46]
+    loaded = [e for e in project.entities(2) if e.tag in project.loads[0].tags]
+    assert [round(e.measure, 2) for e in loaded] == [78.54]
+    # deleting the plane merges the halves; the fixture on the old left half covers the merged face
+    project.remove_item(s1b)
+    assert project.split_lines == [s2]
+    assert sorted(round(e.measure, 2) for e in top_faces(project)) == [78.54, 3921.46]
+    assert [round(e.measure, 2) for e in project.entities(2) if e.tag in project.fixtures[0].tags] == [3921.46]
+    project.remove_item(s2)
+    assert len(project.entities(2)) == 6 and not project.split_lines
+    assert [round(e.measure) for e in project.entities(2) if e.tag in project.loads[0].tags] == [4000]
+
+
+def test_split_edges_in_2d(project):
+    project.new_shape("rectangle", width=100, height=20)
+    top = edges_at(project, y=20)
+    project.add_load("force", 1, top, 100, (0, -1, 0))
+    with pytest.raises(ValueError, match="normal X or Y"):
+        project.make_split_line("plane", 1, top, (30, 0, 0), (0, 0, 1))
+    project.add_split_line("plane", 1, top, (30, 0, 0), (1, 0, 0))
+    assert sorted(round(e.measure) for e in project.entities(1) if abs(e.centroid[1] - 20) < 1e-6) == [30, 70]
+    assert len(project.loads[0].tags) == 2
+    right = [e.tag for e in project.entities(1) if abs(e.centroid[1] - 20) < 1e-6 and e.centroid[0] > 30]
+    project.add_split_line("circle", 1, right, (60, 20, 0), radius=5)
+    assert sorted(round(e.measure) for e in project.entities(1) if abs(e.centroid[1] - 20) < 1e-6) == [10, 25, 30, 35]
+    assert len(project.loads[0].tags) == 4
+
+
+def test_split_lines_need_cad_geometry(project, tmp_path):
+    import gmsh
+
+    gmsh.model.add("s")
+    gmsh.model.occ.addBox(0, 0, 0, 10, 10, 10)
+    gmsh.model.occ.synchronize()
+    gmsh.model.mesh.generate(2)
+    stl = tmp_path / "box.stl"
+    gmsh.write(str(stl))
+    project.open(stl)
+    assert "STL" in project.split_unavailable_reason()
+    with pytest.raises(ValueError, match="STL"):
+        project.add_split_line("plane", 2, [project.entities(2)[0].tag], (5, 0, 0), (1, 0, 0))

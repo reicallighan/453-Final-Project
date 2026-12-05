@@ -19,6 +19,7 @@ COLOR_FIXTURE = "#257de0"     # blue
 COLOR_LOAD = "#ec4647"        # red
 COLOR_SELECT = "#f2a600"      # yellow
 COLOR_HIGHLIGHT = "#00b894"   # aqua: item chosen in the sidebar
+COLOR_SPLIT = "#8a5cf6"       # violet: split lines (toolbar / sidebar icon)
 COLOR_SURFACE = "#d6dae0"
 COLOR_EDGE = "#3c4048"
 COLOR_MESH_EDGE = "#6b7078"

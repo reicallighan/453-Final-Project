@@ -79,7 +79,33 @@ The selection turns yellow.
 
 2D models put fixtures and loads on **edges**. 3D models use **faces** (or points).
 
-### 3.3 Add fixtures (supports)
+### 3.3 Split lines: put a fixture or load on part of a face (optional)
+
+![Split lines: a plane split and a round patch carrying a pressure](docs/images/8_split_lines.png)
+
+A fixture or load covers a whole face. To use only part of a face (half of the top, or a round
+pad where a load sits), split the face first, as with a split line in SolidWorks. Select the
+face, click **Split line** (Ctrl+K) and choose a type:
+
+- **Plane:** cuts the selected faces where a plane crosses them. Pick the normal (**X**, **Y**,
+  **Z** or a custom vector) and a point the plane goes through. For an X plane only the point's
+  x matters, so "X = 50" cuts at x = 50 mm.
+- **Circle:** cuts a round patch (centre and radius) out of the selected face, e.g. the
+  footprint of a load pad, washer or bolt head. The circle sits square to the face at its centre.
+
+Press **Pick on model** and click the part to set the point or centre. In 2D models, split lines
+divide the selected **edges** instead (the plane becomes a line across the x-y plane).
+
+- The part stays one solid, and the new faces appear in the lists and in the view.
+- Fixtures and loads already on a face that you split stay on all of its pieces.
+- **Split lines** in the sidebar lists them. Double-click one to change it, or press **Delete**
+  to remove it; the pieces join up again, and a fixture or load on one piece then covers the
+  whole face.
+- Changing a split line clears the mesh: mesh again before solving.
+- Split lines work on STEP / IGES, SolidWorks parts and *New shape* models. They do not work on
+  STL files (open the part as STEP or `.sldprt`) or `.msh` files.
+
+### 3.4 Add fixtures (supports)
 
 ![Add fixture dialog](docs/images/7_fixture_dialog.png)
 
@@ -98,7 +124,7 @@ Select the face, edge or point, then click **Add fixture** and pick a **Type**:
 The dialog stays open while you click in the view; its list ticks whatever you select.
 Fixtures are drawn in the view: blue cones (fixed), balls (roller), a pin through the hole (hinge).
 
-### 3.4 Add loads
+### 3.5 Add loads
 
 ![Add load dialog](docs/images/2_add_load_dialog.png)
 
@@ -120,7 +146,7 @@ mm). The force acts at the mesh node nearest to that point.
 
 Red arrows show loads; a moment shows as arrows circling its axis.
 
-### 3.5 Assign a material
+### 3.6 Assign a material
 
 ![Material library](docs/images/3_material_library.png)
 
@@ -131,7 +157,7 @@ if you want gravity).
 **2D models only:** double-click *Thickness ...* in the sidebar to set the plate thickness and
 plane stress or plane strain.
 
-### 3.6 Mesh
+### 3.7 Mesh
 
 Click **Mesh**. The defaults are good: **quadratic** elements and an automatic size of about
 half the part's thinnest section.
@@ -140,12 +166,12 @@ half the part's thinnest section.
 - **Avoid "Linear" elements.** They are far too stiff in bending: deflections can come out 3–5×
   too small. The app warns you if you use them.
 
-### 3.7 Solve
+### 3.8 Solve
 
 Click **Solve** (F5). In the dialog you can turn on **gravity** (self-weight). The part
 needs a material, at least one fixture, and at least one load (or gravity).
 
-### 3.8 Look at the results
+### 3.9 Look at the results
 
 ![Results view](docs/images/4_results_von_mises.png)
 
@@ -178,7 +204,7 @@ its deflection curve. Change **Show** for any other result, and **Per slice** fo
 largest magnitude, average, maximum or minimum in each slice. **Export CSV...** saves the
 numbers for Excel or a report; the toolbar zooms and saves the picture.
 
-### 3.9 Mesh convergence (recommended before trusting a result)
+### 3.10 Mesh convergence (recommended before trusting a result)
 
 ![Convergence results](docs/images/5_convergence.png)
 

@@ -11,6 +11,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .dialogs import (
     FixtureDialog,
     LoadDialog,
+    SplitLineDialog,
     MaterialLibraryDialog,
     MeshDialog,
     ModelSettingsDialog,
@@ -21,8 +22,8 @@ from .dialogs import (
     ReportDialog,
     SolveDialog,
 )
-from .project import DIM_NAMES, OPEN_FILE_FILTER, SOLIDWORKS_EXTENSIONS, Fixture, Load, Project
-from .viewer import COLOR_FIXTURE, COLOR_LOAD, COLOR_SCHEMES, ModelViewer, auto_scale
+from .project import DIM_NAMES, OPEN_FILE_FILTER, SOLIDWORKS_EXTENSIONS, Fixture, Load, Project, SplitLine
+from .viewer import COLOR_FIXTURE, COLOR_LOAD, COLOR_SCHEMES, COLOR_SPLIT, ModelViewer, auto_scale
 
 ROLE_ITEM = QtCore.Qt.UserRole + 1
 
@@ -117,6 +118,9 @@ class MainWindow(QtWidgets.QMainWindow):
                                "Open STEP, IGES, SolidWorks part, STL, Gmsh .geo/.msh")
         self.act_new = action("New shape...", self.new_shape, _icon_from_text("N", "#5a6270"), "Ctrl+N",
                               "Create a rectangle, plate with hole, box or cylinder")
+        self.act_split = action("Split line", self.add_split_line, _icon_from_text("/", COLOR_SPLIT), "Ctrl+K",
+                                "Divide faces (2D: edges) with a plane or a circle, so a fixture or load "
+                                "can act on part of a face")
         self.act_fix = action("Add fixture", self.add_fixture, _icon_from_text("F", COLOR_FIXTURE), "Ctrl+F",
                               "Fix points, edges or faces")
         self.act_load = action("Add load", self.add_load, _icon_from_text("L", COLOR_LOAD), "Ctrl+L",
@@ -145,7 +149,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.mode_actions[dim] = a
             tb.addAction(a)
         tb.addSeparator()
-        for a in (self.act_fix, self.act_load, self.act_mat, self.act_mesh, self.act_solve, self.act_conv):
+        for a in (self.act_split, self.act_fix, self.act_load, self.act_mat, self.act_mesh, self.act_solve,
+                  self.act_conv):
             tb.addAction(a)
         tb.addSeparator()
         tb.addAction(self.act_reset)
@@ -158,7 +163,8 @@ class MainWindow(QtWidgets.QMainWindow):
         m.addSeparator()
         m.addAction(action("Exit", self.close, shortcut="Ctrl+Q"))
         m = self.menuBar().addMenu("&Model")
-        for a in (self.act_fix, self.act_load, self.act_mat, self.act_mesh, self.act_solve, self.act_conv):
+        for a in (self.act_split, self.act_fix, self.act_load, self.act_mat, self.act_mesh, self.act_solve,
+                  self.act_conv):
             m.addAction(a)
         m.addAction(action("2D settings (thickness)...", self.model_settings))
         m = self.menuBar().addMenu("&View")
@@ -239,8 +245,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def refresh(self, *, redraw: bool = False, reset_camera: bool = False) -> None:
         p = self.project
         has = p.has_model
-        for a in (self.act_fix, self.act_load, self.act_mat, self.act_mesh, self.act_solve, self.act_conv,
-                  self.act_reset):
+        for a in (self.act_split, self.act_fix, self.act_load, self.act_mat, self.act_mesh, self.act_solve,
+                  self.act_conv, self.act_reset):
             a.setEnabled(has)
         if self.showing_results and not p.result_is_current:
             self.showing_results = False      # the model changed: back to the model view
@@ -295,6 +301,10 @@ class MainWindow(QtWidgets.QMainWindow):
                       "Double-click to change")
         else:
             child(model, "(no model)")
+        if p.split_lines:
+            sp = section(f"Split lines ({len(p.split_lines)})", _icon_from_text("/", COLOR_SPLIT))
+            for item in p.split_lines:
+                child(sp, f"{item.name}: {item.describe()}", ("split", item), "Double-click to edit, Delete to remove")
         mat = section("Material", _icon_from_text("M", "#6a4ce2"))
         if p.material:
             m = p.material
@@ -504,7 +514,8 @@ class MainWindow(QtWidgets.QMainWindow):
             def location_mode(on, d=dlg):
                 self.viewer.location_mode = bool(on)
                 if on:
-                    self.statusBar().showMessage("Click the point on the part where the force acts.")
+                    self.statusBar().showMessage(getattr(d, "pick_prompt",
+                                                         "Click the point on the part where the force acts."))
             dlg.locationModeChanged.connect(location_mode)
             self.viewer.locationPicked.connect(dlg.set_location)
         dlg.previewChanged.connect(lambda sel: self.viewer.highlight(*(sel if sel else (None,))))
@@ -537,13 +548,37 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewer.highlight(None)
 
     def _item_submitted(self, new, old) -> None:
-        if old is None:
-            self.project.add_item(new)
-        else:
-            self.project.replace_item(old, new)
+        split = isinstance(new, SplitLine)
+        try:
+            if split:
+                QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            if old is None:
+                self.project.add_item(new)
+            else:
+                self.project.replace_item(old, new)
+        except Exception as exc:
+            self._error("Split line" if split else "Edit", exc)
+            self.refresh(redraw=split)
+            return
+        finally:
+            if split:
+                QtWidgets.QApplication.restoreOverrideCursor()
         self.viewer.set_selection(self.viewer.mode, [])
-        self.refresh()
-        self.statusBar().showMessage(f"{'Updated' if old else 'Added'} {new.name}: {new.describe() if isinstance(new, Load) else new.describe(self.project.ndim)}", 8000)
+        self.refresh(redraw=split)
+        text = new.describe(self.project.ndim) if isinstance(new, Fixture) else new.describe()
+        note = f"  ({self.project.geometry_note})" if split and self.project.geometry_note else ""
+        self.statusBar().showMessage(f"{'Updated' if old else 'Added'} {new.name}: {text}{note}", 10000)
+
+    def add_split_line(self, split: SplitLine | None = None) -> None:
+        if not self._require_model():
+            return
+        reason = self.project.split_unavailable_reason()
+        if reason:
+            QtWidgets.QMessageBox.information(self, "Split line", f"Split lines are not available: {reason}.")
+            return
+        self.show_model_view()
+        self._show_item_dialog(SplitLineDialog(self.project, split if isinstance(split, SplitLine) else None,
+                                               selection=self.viewer.selection, parent=self))
 
     def add_fixture(self, fixture: Fixture | None = None) -> None:
         if not self._require_model():
@@ -562,9 +597,13 @@ class MainWindow(QtWidgets.QMainWindow):
     def remove_item(self, item) -> None:
         if QtWidgets.QMessageBox.question(self, "Delete", f"Delete {item.name}?") != QtWidgets.QMessageBox.Yes:
             return
-        self.project.remove_item(item)
+        split = isinstance(item, SplitLine)
+        try:
+            self.project.remove_item(item)
+        except Exception as exc:
+            self._error("Delete", exc)
         self.viewer.highlight(None)
-        self.refresh()
+        self.refresh(redraw=split)
 
     # ------------------------------------------------------------------ material, mesh, settings
     def material_library(self) -> None:
@@ -805,6 +844,8 @@ class MainWindow(QtWidgets.QMainWindow):
         data = self._tree_item(current)
         if data and data[0] in ("fixture", "load"):
             self.viewer.highlight(data[1].dim, data[1].tags)
+        elif data and data[0] == "split":
+            self.viewer.highlight(data[1].dim, self.project.split_entities(data[1]))
         elif self._open_dialog is None:
             self.viewer.highlight(None)
 
@@ -813,7 +854,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if not data:
             return
         kind, obj = data
-        if kind == "fixture":
+        if kind == "split":
+            self.add_split_line(obj)
+        elif kind == "fixture":
             self.add_fixture(obj)
         elif kind == "load":
             self.add_load(obj)
@@ -838,10 +881,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def _tree_menu(self, pos) -> None:
         data = self._tree_item(self.tree.itemAt(pos))
         menu = QtWidgets.QMenu(self)
-        if data and data[0] in ("fixture", "load"):
+        if data and data[0] in ("fixture", "load", "split"):
             menu.addAction("Edit...", lambda: self._tree_double_click(self.tree.itemAt(pos), 0))
             menu.addAction("Delete", lambda: self.remove_item(data[1]))
         else:
+            menu.addAction(self.act_split)
             menu.addAction(self.act_fix)
             menu.addAction(self.act_load)
             menu.addAction(self.act_mat)
@@ -852,7 +896,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def eventFilter(self, obj, event) -> bool:
         if obj is self.tree and event.type() == QtCore.QEvent.KeyPress and event.key() == QtCore.Qt.Key_Delete:
             data = self._tree_item(self.tree.currentItem())
-            if data and data[0] in ("fixture", "load"):
+            if data and data[0] in ("fixture", "load", "split"):
                 self.remove_item(data[1])
                 return True
         return super().eventFilter(obj, event)
