@@ -26,6 +26,7 @@ from .dialogs import (
     GraphDialog,
     ReportDialog,
     SolveDialog,
+    VerificationDialog,
 )
 from . import app_settings, units
 from .project import (DIM_NAMES, OPEN_FILE_FILTER, PROJECT_EXTENSION, SOLIDWORKS_EXTENSIONS, STL_EXTENSIONS,
@@ -236,6 +237,9 @@ class MainWindow(QtWidgets.QMainWindow):
             m.addAction(self.mode_actions[dim])
         m.addSeparator()
         um = m.addMenu("Units")
+        hm = self.menuBar().addMenu("&Help")
+        hm.addAction(action("Verification benchmarks...", self.verification,
+                            tip="Solve problems with known answers and compare (python -m fea verify)"))
         self.units_group = QtGui.QActionGroup(self)
         self.unit_actions = {}
         for key, label in units.SYSTEMS.items():
@@ -647,6 +651,45 @@ class MainWindow(QtWidgets.QMainWindow):
             dlg.close()
             dlg.deleteLater()
             self._job_dialog = None
+
+    def verification(self) -> None:
+        """Run the verification benchmarks in a separate process (they build their own models, so
+        the open model is not touched) and show the comparison table."""
+        import json
+        import os
+        import subprocess
+        import sys
+
+        root = Path(__file__).resolve().parents[2]
+        env = dict(os.environ, PYTHONUTF8="1", PYTHONPATH=str(root) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+
+        def work(_state):
+            proc = subprocess.run([sys.executable, "-m", "fea", "verify", "--json"], cwd=str(root), env=env,
+                                  capture_output=True, timeout=900,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if proc.returncode not in (0, 1):
+                tail = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
+                raise RuntimeError("the benchmarks did not run: " + " / ".join(tail))
+            return json.loads(proc.stdout.decode("utf-8"))
+
+        try:
+            checks = self._run_job("Solving the verification benchmarks...", work, title="Verification",
+                                   cancel="abandon")
+        except JobCancelled:
+            return
+        except Exception as exc:
+            self._error("Verification", exc)
+            return
+        n_ok = sum(c["passed"] for c in checks)
+        self.statusBar().showMessage(f"Verification: {n_ok} of {len(checks)} checks passed", 10000)
+        self._last_verification = checks
+        dlg = VerificationDialog(checks, self)
+        if self.testAttribute(QtCore.Qt.WA_DontShowOnScreen):
+            dlg.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)
+            dlg.show()
+            self._verification_dialog = dlg
+            return
+        dlg.exec()
 
     def _require_model(self) -> bool:
         if not self.project.has_model:

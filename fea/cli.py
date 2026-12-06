@@ -125,6 +125,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="stress unit for the table (default MPa)")
     p.add_argument("--verbose", "-v", action="store_true", help=argparse.SUPPRESS)
 
+    p = sub.add_parser("verify", help="solve benchmark problems and compare with hand calculations",
+                       description="Solve the verification benchmarks (axial bar, cantilever, plate "
+                                   "with a hole, thick cylinder, thermal stress, enforced displacement, "
+                                   "self-weight, bearing load) the way the app does and compare each "
+                                   "result with its textbook value. Exit code 1 if any check fails.")
+    fmt = p.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="print the checks as JSON")
+    fmt.add_argument("--markdown", action="store_true", help="print a Markdown table")
+    p.add_argument("--verbose", "-v", action="store_true", help="full tracebacks on errors")
+
     p = sub.add_parser("version", help="print versions")
     p.add_argument("--verbose", "-v", action="store_true", help=argparse.SUPPRESS)
     return parser
@@ -208,6 +218,23 @@ def _cmd_materials(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_verify(args: argparse.Namespace) -> int:
+    import json
+
+    from fea.verification import format_table, markdown_table, run_all
+
+    quiet = args.json or args.markdown
+    checks = run_all(None if quiet else lambda i, n, name: print(f"[{i + 1}/{n}] {name.replace('_', ' ')}",
+                                                                 file=sys.stderr, flush=True))
+    if args.json:
+        print(json.dumps([c.as_dict() for c in checks], indent=2, ensure_ascii=False))
+    elif args.markdown:
+        print(markdown_table(checks))
+    else:
+        print(format_table(checks))
+    return 0 if all(c.passed for c in checks) else 1
+
+
 def _cmd_version(args: argparse.Namespace) -> int:
     import platform
 
@@ -229,7 +256,7 @@ def _show_warning(message, category, filename, lineno, file=None, line=None) -> 
 
 
 _COMMANDS = {"info": _cmd_info, "mesh": _cmd_mesh, "gui": _cmd_gui, "plot": _cmd_plot,
-             "app": _cmd_app, "materials": _cmd_materials, "version": _cmd_version}
+             "app": _cmd_app, "materials": _cmd_materials, "verify": _cmd_verify, "version": _cmd_version}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

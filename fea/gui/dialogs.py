@@ -1058,6 +1058,56 @@ class SolveDialog(QtWidgets.QDialog):
             self.project.set_temperature_change(dt)
 
 
+class VerificationDialog(QtWidgets.QDialog):
+    """Results of the verification benchmarks (``python -m fea verify``) as a table."""
+
+    COLUMNS = ["Case", "Quantity", "Expected", "FEA", "Unit", "Error %", "Limit %", "Result", "Reference"]
+
+    def __init__(self, checks: list[dict], parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Verification benchmarks")
+        layout = QtWidgets.QVBoxLayout(self)
+        failed = [c for c in checks if not c["passed"]]
+        self.summary = QtWidgets.QLabel(
+            f"<b>{len(checks) - len(failed)} of {len(checks)} checks passed.</b> Each benchmark is built, "
+            "meshed and solved like a model in the app, then compared with its hand calculation. Constant "
+            "stress states and force totals must match to round-off; beam theory, Heywood's Kt and Lamé to "
+            "a few percent (theory approximations plus mesh error).")
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.table = QtWidgets.QTableWidget(len(checks), len(self.COLUMNS))
+        self.table.setHorizontalHeaderLabels(self.COLUMNS)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        for r, c in enumerate(checks):
+            cells = [c["case"], c["quantity"], f"{c['expected']:.6g}", f"{c['computed']:.6g}", c["unit"],
+                     f"{c['error_percent']:.3g}", f"{c['tolerance']:g}", "pass" if c["passed"] else "FAIL",
+                     c["reference"]]
+            for col, text in enumerate(cells):
+                item = QtWidgets.QTableWidgetItem(text)
+                if 2 <= col <= 6:
+                    item.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+                if col == 7:
+                    item.setForeground(QtGui.QColor("#0a7a1e" if c["passed"] else "#b3261e"))
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                self.table.setItem(r, col, item)
+        self.table.resizeColumnsToContents()
+        self.table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.table, 1)
+        text = "\t".join(self.COLUMNS) + "\n" + "\n".join(
+            "\t".join(self.table.item(r, col).text() for col in range(len(self.COLUMNS)))
+            for r in range(len(checks)))
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        copy = buttons.addButton("Copy table", QtWidgets.QDialogButtonBox.ActionRole)
+        copy.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(text))
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.resize(1100, 420)
+
+
 class ReportDialog(QtWidgets.QDialog):
     """Read-only text (the solver report)."""
 

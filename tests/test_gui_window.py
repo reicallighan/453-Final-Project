@@ -866,3 +866,15 @@ def test_solve_runs_in_the_background(window, app, monkeypatch):
     p.generate_mesh(MeshSettings(size=8))
     window.solve()
     assert threads == ["fea-job"] and p.result_is_current and window.showing_results
+
+
+def test_verification_menu(window, app):
+    window.project.new_shape("box")
+    window._after_model_loaded()
+    window.verification()                         # runs in a separate process: the model stays
+    dlg = window._verification_dialog
+    assert dlg.table.rowCount() == len(window._last_verification) >= 10
+    assert all(c["passed"] for c in window._last_verification)
+    assert "checks passed" in dlg.summary.text()
+    assert window.project.name.startswith("Box") or window.project.model_dim == 3
+    dlg.close()
