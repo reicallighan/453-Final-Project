@@ -427,6 +427,14 @@ class Project:
             if not len(gmsh.model.mesh.getElementTypes()):
                 self._reset_model()
                 raise ValueError(f"{display_name} contains no mesh")
+            from . import mesh_boundary
+
+            if mesh_boundary.needs_boundary(gmsh):     # e.g. only the tetrahedra were saved
+                try:
+                    mesh_boundary.add_boundary(gmsh)
+                except Exception as exc:
+                    self._reset_model()
+                    raise ValueError(f"{display_name}: could not find the outside of the mesh ({exc})") from exc
             self._mesh_only = True
         self._finish_load(display_name, source)
 
@@ -604,7 +612,10 @@ class Project:
         """Geometric entities of dimension ``dim`` (for lists in the dialogs)."""
         gmsh = self._gmsh
         out = []
+        cache: dict = {}
         for d, tag in gmsh.model.getEntities(dim):
+            if self._mesh_only and not len(gmsh.model.mesh.getElementTypes(d, tag)):
+                continue          # an entity of the mesh file without elements: nothing to select
             try:
                 measure = float(gmsh.model.occ.getMass(d, tag)) if d > 0 else None
             except Exception:
@@ -616,10 +627,48 @@ class Project:
                     b = gmsh.model.getBoundingBox(0, tag)
                     c = [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2]
             else:
-                b = gmsh.model.getBoundingBox(d, tag)
-                c = [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2]
+                try:
+                    b = gmsh.model.getBoundingBox(d, tag)
+                    c = [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2]
+                except Exception:        # discrete entity made from a mesh file: use its mesh
+                    c, _ = self._mesh_entity_info(d, tag, cache, measure=False)
+            if d in (1, 2) and not measure:
+                measure = self._mesh_entity_info(d, tag, cache)[1]
             out.append(EntityInfo(d, int(tag), measure, tuple(float(x) for x in c)))
         return out
+
+    def _mesh_entity_info(self, dim: int, tag: int, cache: dict | None = None,
+                          measure: bool = True) -> tuple[list[float], float | None]:
+        """Bounding-box centre and length / area of an entity, from its mesh elements
+        (``cache``: shared between calls, holds the node table)."""
+        gmsh = self._gmsh
+        _, xyz, _ = gmsh.model.mesh.getNodes(dim, tag, includeBoundary=True)
+        pts = np.asarray(xyz, dtype=float).reshape(-1, 3)
+        if not len(pts):
+            return [0.0, 0.0, 0.0], None
+        centre = list((pts.min(axis=0) + pts.max(axis=0)) / 2)
+        if dim not in (1, 2) or not measure:
+            return centre, None
+        cache = {} if cache is None else cache
+        if "lookup" not in cache:
+            all_tags, all_xyz, _ = gmsh.model.mesh.getNodes()
+            all_tags = np.asarray(all_tags, dtype=np.int64)
+            lookup = np.full(int(all_tags.max()) + 1 if all_tags.size else 1, -1, dtype=np.int64)
+            lookup[all_tags] = np.arange(all_tags.size)
+            cache["lookup"], cache["xyz"] = lookup, np.asarray(all_xyz, dtype=float).reshape(-1, 3)
+        lookup, all_xyz = cache["lookup"], cache["xyz"]
+        total = 0.0
+        for typ, _, nodes in zip(*gmsh.model.mesh.getElements(dim, tag)):
+            _, _, _, nn, _, nc = gmsh.model.mesh.getElementProperties(int(typ))
+            c = np.asarray(nodes, dtype=np.int64).reshape(-1, nn)[:, :nc]
+            x = all_xyz[lookup[c]]
+            if dim == 1:
+                total += float(np.linalg.norm(x[:, 1] - x[:, 0], axis=1).sum())
+            elif nc == 3:
+                total += 0.5 * float(np.linalg.norm(np.cross(x[:, 1] - x[:, 0], x[:, 2] - x[:, 0]), axis=1).sum())
+            else:
+                total += 0.5 * float(np.linalg.norm(np.cross(x[:, 2] - x[:, 0], x[:, 3] - x[:, 1]), axis=1).sum())
+        return centre, total
 
     def named_groups(self) -> list[tuple[str, int, tuple[int, ...]]]:
         """Physical groups defined in the opened file: (name, dim, entity tags)."""
@@ -1232,7 +1281,8 @@ class Project:
     def _ensure_preview(self) -> None:
         """Make sure there is a surface tessellation to draw (a coarse mesh for CAD)."""
         gmsh = self._gmsh
-        if len(gmsh.model.mesh.getElementTypes(2)) and len(gmsh.model.mesh.getElementTypes(1)):
+        if self._mesh_only or (len(gmsh.model.mesh.getElementTypes(2)) and len(gmsh.model.mesh.getElementTypes(1))):
+            # (a mesh file's mesh is the model: never replace it with a preview)
             self._preview = not self._mesh_only and self.mesh is None and self._stl_source is None
             return
         gmsh.model.mesh.clear()
@@ -1274,13 +1324,9 @@ class Project:
                 lines.append(conn)
                 line_ent.append(np.full(len(conn), t))
         verts, vtags = [], []
-        for _, t in gmsh.model.getEntities(0):
-            try:
-                verts.append(gmsh.model.getValue(0, t, []))
-            except Exception:
-                b = gmsh.model.getBoundingBox(0, t)
-                verts.append([b[0], b[1], b[2]])
-            vtags.append(t)
+        for e in self.entities(0):
+            verts.append(e.centroid)
+            vtags.append(e.tag)
         return DisplayData(
             points=pts,
             faces=faces,

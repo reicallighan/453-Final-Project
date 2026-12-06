@@ -818,6 +818,63 @@ def test_save_and_open_stl_and_msh_projects(project, tmp_path):
             other.close()
 
 
+def _write_domain_only_mesh(path, dim):
+    """A quadratic mesh file holding only the elements of one domain physical group."""
+    import gmsh
+
+    current = gmsh.model.getCurrent()
+    gmsh.model.add("domain_only")
+    try:
+        if dim == 3:
+            gmsh.model.occ.addBox(0, 0, 0, 50, 20, 10)
+        else:
+            r = gmsh.model.occ.addRectangle(0, 0, 0, 100, 50)
+            h = gmsh.model.occ.addDisk(50, 25, 0, 10, 10)
+            gmsh.model.occ.cut([(2, r)], [(2, h)])
+        gmsh.model.occ.synchronize()
+        gmsh.model.addPhysicalGroup(dim, [t for _, t in gmsh.model.getEntities(dim)], name="solid")
+        gmsh.option.setNumber("Mesh.MeshSizeMax", 5 if dim == 3 else 4)
+        gmsh.model.mesh.generate(dim)
+        gmsh.model.mesh.setOrder(2)
+        gmsh.write(str(path))
+    finally:
+        gmsh.option.setNumber("Mesh.MeshSizeMax", 1e22)
+        gmsh.model.remove()
+        if current:
+            gmsh.model.setCurrent(current)
+
+
+@pytest.mark.parametrize("dim", [3, 2])
+def test_mesh_file_with_only_domain_elements(project, tmp_path, dim):
+    path = tmp_path / f"only{dim}.msh"
+    _write_domain_only_mesh(path, dim)
+    project.open(path)
+    assert project.model_dim == dim and project.is_mesh_only
+    counts = [len(project.entities(d)) for d in range(dim)]
+    assert counts == ([8, 12, 6] if dim == 3 else [5, 5])       # box; plate sides + hole
+    sides = project.entities(dim - 1)
+    if dim == 3:
+        assert sorted(round(e.measure, 6) for e in sides) == [200] * 2 + [500] * 2 + [1000] * 2
+    else:
+        hole = [e for e in sides if np.allclose(e.centroid[:2], (50, 25), atol=1e-6)]
+        assert len(hole) == 1 and hole[0].measure == pytest.approx(2 * np.pi * 10, rel=1e-2)   # chords
+    data = project.display_data()
+    assert len(data.vertices) == counts[0]
+    lo, hi = project.bounding_box()
+    left = [e.tag for e in sides if abs(e.centroid[0] - lo[0]) < 1e-6]
+    right = [e.tag for e in sides if abs(e.centroid[0] - hi[0]) < 1e-6]
+    assert len(left) == len(right) == 1
+    project.add_fixture(dim - 1, left)
+    project.add_load("force", dim - 1, right, 1000, (1, 0, 0))
+    project.set_material(get_material("A36"))
+    project.generate_mesh()
+    res = project.solve()
+    assert res.reactions.sum(axis=0)[0] == pytest.approx(-1000, rel=1e-8)
+    # the fixture holds the mid-side nodes too: every node on the left end is fixed
+    x = project.mesh.nodes[:, 0]
+    assert set(project.mesh.group_nodes("fea_fixture_0")) == set(np.flatnonzero(np.abs(x - lo[0]) < 1e-9))
+
+
 def test_open_rejects_other_files(project, tmp_path):
     bad = tmp_path / "x.feaproj"
     bad.write_text("not a zip")
