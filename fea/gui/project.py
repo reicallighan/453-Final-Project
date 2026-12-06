@@ -1854,6 +1854,16 @@ class Project:
 
     def solve(self) -> StaticResult:
         """Build the load case on the current mesh and run the static solver."""
+        run = self.prepare_solve()
+        return self.accept_result(run(), self._version)
+
+    def prepare_solve(self):
+        """Check the model and build the load case (uses Gmsh: call it on the GUI thread).
+
+        Returns a function without arguments that runs the solver and returns the
+        :class:`StaticResult`; it only uses NumPy / SciPy, so it can run in a worker thread.
+        Pass its result to :meth:`accept_result`.
+        """
         if not self.has_model:
             raise ValueError("open or create a model first")
         if self.material is None:
@@ -1870,12 +1880,17 @@ class Project:
             raise ValueError(f"{self.material.name} has no thermal expansion coefficient, so a temperature "
                              "change cannot be applied (give one in a custom material)")
         lc = self.build_load_case()
-        self.result = solve_static(lc, self.material, plane=self.plane,
-                                   gravity=self.gravity_vector() if self.gravity_on else None,
-                                   alpha=(self.material.alpha or 0.0) if self.delta_T else 0.0,
-                                   delta_T=self.delta_T)
-        self._result_version = self._version
-        return self.result
+        material = self.material
+        options = dict(plane=self.plane, gravity=self.gravity_vector() if self.gravity_on else None,
+                       alpha=(material.alpha or 0.0) if self.delta_T else 0.0, delta_T=self.delta_T)
+        return lambda: solve_static(lc, material, **options)
+
+    def accept_result(self, result: StaticResult, version: int) -> StaticResult:
+        """Keep ``result``, solved for the model as it was at ``version`` (see :meth:`prepare_solve`);
+        it counts as current only if the model has not changed since."""
+        self.result = result
+        self._result_version = version
+        return result
 
     # ------------------------------------------------------------------ mesh convergence
     def run_convergence(self, *, adaptive: bool = True, tolerance: float = 0.02, target_error: float = 0.05,

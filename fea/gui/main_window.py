@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import tempfile
+import threading
+import time
 import traceback
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -67,6 +70,10 @@ def _icon_from_text(text: str, color: str) -> QtGui.QIcon:
     return QtGui.QIcon(pm)
 
 
+class JobCancelled(Exception):
+    """The user stopped waiting for a background job (see :meth:`MainWindow._run_job`)."""
+
+
 class _ConvertWorker(QtCore.QObject):
     """Runs the SolidWorks -> STEP conversion off the GUI thread."""
 
@@ -101,6 +108,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._thread: QtCore.QThread | None = None
         self._ask_to_save = not off_screen      # "save changes?" when a model would be replaced / closed
         self._ask_stl_unit = not off_screen     # hidden windows (tests) take the unit system's default
+        self._job_dialog = None                 # progress dialog of a running background job
         self._section_timer = QtCore.QTimer(self)
         self._section_timer.setSingleShot(True)
         self._section_timer.setInterval(60)
@@ -555,6 +563,91 @@ class MainWindow(QtWidgets.QMainWindow):
 
         return _Busy()
 
+    def _run_job(self, label: str, fn, *, title: str, cancel: str | None = None, maximum: int = 0):
+        """Run ``fn(state)`` in a worker thread while a progress dialog shows the elapsed time.
+
+        The window stays responsive (it redraws) but takes no input. ``fn`` may set
+        ``state.message`` and ``state.value`` (0..``maximum``) and should look at
+        ``state.cancelled``. ``cancel``: None (no Cancel button), "stop" (``fn`` stops by itself
+        when cancelled; its return value is used) or "abandon" (stop waiting at once and raise
+        :class:`JobCancelled`; the thread finishes in the background and its result is thrown
+        away, so ``fn`` must not change the model). ``fn``'s exceptions are raised here.
+        Only one job runs at a time, and the GUI does not call Gmsh while it runs.
+        """
+        state = SimpleNamespace(message=label, value=0, cancelled=False, done=False, result=None, exc=None)
+
+        def work():
+            try:
+                state.result = fn(state)
+            except BaseException as exc:           # noqa: BLE001 - handed to the GUI thread
+                state.exc = exc
+            finally:
+                state.done = True
+
+        thread = threading.Thread(target=work, name="fea-job", daemon=True)
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        self.statusBar().showMessage(label)
+        try:
+            thread.start()
+            thread.join(0.2)                       # short jobs finish without a dialog flashing up
+            if not state.done:
+                self._wait_for_job(state, label, title, cancel, maximum)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        if not state.done:
+            raise JobCancelled(f"{title} cancelled")
+        if state.exc is not None:
+            raise state.exc
+        return state.result
+
+    def _wait_for_job(self, state, label: str, title: str, cancel: str | None, maximum: int) -> None:
+        dlg = QtWidgets.QProgressDialog(label, "Stop" if cancel == "stop" else "Cancel", 0, maximum, self)
+        if cancel is None:
+            dlg.setCancelButton(None)
+        dlg.setWindowTitle(title)
+        dlg.setWindowModality(QtCore.Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.setMinimumWidth(420)
+        if self.testAttribute(QtCore.Qt.WA_DontShowOnScreen):
+            dlg.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)     # hidden window: hidden dialog
+        self._job_dialog = dlg
+        loop = QtCore.QEventLoop(self)
+        start = time.monotonic()
+
+        def cancelled():
+            state.cancelled = True
+            if cancel == "abandon":
+                loop.quit()
+            else:                                  # keep showing that it is finishing the current step
+                dlg.setCancelButton(None)
+                dlg.show()
+
+        def tick():
+            if state.done:
+                loop.quit()
+                return
+            text = "Stopping after this step..." if state.cancelled else state.message
+            dlg.setLabelText(f"{text}\n\n{time.monotonic() - start:.0f} s")
+            if maximum:
+                dlg.setValue(min(int(state.value), maximum))
+
+        dlg.canceled.connect(cancelled)
+        timer = QtCore.QTimer(self)
+        timer.setInterval(100)
+        timer.timeout.connect(tick)
+        tick()
+        dlg.show()
+        timer.start()
+        try:
+            loop.exec()
+        finally:
+            timer.stop()
+            dlg.close()
+            dlg.deleteLater()
+            self._job_dialog = None
+
     def _require_model(self) -> bool:
         if not self.project.has_model:
             QtWidgets.QMessageBox.information(self, "No model", "Open a file or create a new shape first.")
@@ -978,9 +1071,9 @@ class MainWindow(QtWidgets.QMainWindow):
         dlg = MeshDialog(self.project, self)
         if not dlg.exec():
             return
+        settings = dlg.settings()
         try:
-            with self._busy("Meshing..."):
-                mesh = self.project.generate_mesh(dlg.settings())
+            mesh = self._run_job("Meshing...", lambda _st: self.project.generate_mesh(settings), title="Mesh")
         except Exception as exc:
             self._error("Meshing failed", exc)
             return
@@ -1008,8 +1101,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                               "changed). Mesh it now with the current settings?") != QtWidgets.QMessageBox.Yes:
                 return
             try:
-                with self._busy("Meshing..."):
-                    p.generate_mesh()
+                self._run_job("Meshing...", lambda _st: p.generate_mesh(), title="Mesh")
             except Exception as exc:
                 self._error("Meshing failed", exc)
                 return
@@ -1025,9 +1117,9 @@ class MainWindow(QtWidgets.QMainWindow):
             box.setDefaultButton(remesh)
             box.exec()
             if box.clickedButton() is remesh:
+                quadratic = replace(p.mesh_settings, order=2)
                 try:
-                    with self._busy("Meshing (quadratic)..."):
-                        p.generate_mesh(replace(p.mesh_settings, order=2))
+                    self._run_job("Meshing (quadratic)...", lambda _st: p.generate_mesh(quadratic), title="Mesh")
                 except Exception as exc:
                     self._error("Meshing failed", exc)
                     return
@@ -1039,8 +1131,15 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         try:
             dlg.apply()
-            with self._busy(f"Solving ({p.mesh.n_nodes * p.ndim} unknowns)..."):
-                result = p.solve()
+            run = p.prepare_solve()               # (Gmsh: here, not in the worker thread)
+            version = p._version
+            result = self._run_job(f"Solving ({p.mesh.n_nodes * p.ndim:,} unknowns)...", lambda _st: run(),
+                                   title="Solve", cancel="abandon")
+            p.accept_result(result, version)
+        except JobCancelled:
+            self.refresh()
+            self.statusBar().showMessage("Solve cancelled", 8000)
+            return
         except Exception as exc:
             self._error("Solve failed", exc)
             self.refresh()
@@ -1087,35 +1186,26 @@ class MainWindow(QtWidgets.QMainWindow):
         if not dlg.exec():
             return
         opts = dlg.options()
-        progress = QtWidgets.QProgressDialog("Solving the first mesh...", "Stop", 0, opts["max_iterations"], self)
-        progress.setWindowTitle("Mesh convergence")
-        progress.setWindowModality(QtCore.Qt.WindowModal)
-        progress.setMinimumDuration(0)
-        progress.setValue(0)
-        QtWidgets.QApplication.processEvents()
 
-        def report(step):
-            change = "" if step.change_displacement is None else \
-                f", change {100 * step.change_displacement:.2f} % (displacement)"
-            progress.setValue(step.iteration)
-            progress.setLabelText(f"Mesh {step.iteration}: {step.n_elements:,} elements, max displacement "
-                                  f"{units.fmt(step.max_displacement, 'length', 5)}, max von Mises "
-                                  f"{units.fmt(step.max_von_mises, 'stress')}"
-                                  f"{change}\nRefining and solving the next mesh...")
-            QtWidgets.QApplication.processEvents()
-            return not progress.wasCanceled()
+        def work(state):
+            def report(step):                      # (worker thread: only plain values for the dialog)
+                change = "" if step.change_displacement is None else \
+                    f", change {100 * step.change_displacement:.2f} % (displacement)"
+                state.value = step.iteration
+                state.message = (f"Mesh {step.iteration}: {step.n_elements:,} elements, max displacement "
+                                 f"{units.fmt(step.max_displacement, 'length', 5)}, max von Mises "
+                                 f"{units.fmt(step.max_von_mises, 'stress')}"
+                                 f"{change}\nRefining and solving the next mesh...")
+                return not state.cancelled
+            return p.run_convergence(progress=report, **opts)
 
-        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
         try:
-            study = p.run_convergence(progress=report, **opts)
+            study = self._run_job("Solving the first mesh...", work, title="Mesh convergence", cancel="stop",
+                                  maximum=opts["max_iterations"])
         except Exception as exc:
-            progress.close()
             self._error("Mesh convergence failed", exc)
             self.refresh(redraw=True)
             return
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
-        progress.close()
         self._scale = None
         fields = p.result.available_fields()
         self.field_combo.blockSignals(True)

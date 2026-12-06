@@ -798,3 +798,71 @@ def test_save_and_open_project_with_results(window, app, monkeypatch, tmp_path):
     assert window.field_combo.currentText() == "von Mises stress"
     np.testing.assert_allclose(window.project.result.displacement, u, atol=1e-13)
     assert "with its mesh and results" in window.statusBar().currentMessage()
+
+
+def test_background_jobs(window, app):
+    import threading
+
+    from fea.gui.main_window import JobCancelled
+
+    assert window._run_job("quick", lambda st: 42, title="Job") == 42          # no dialog at all
+    with pytest.raises(ZeroDivisionError):
+        window._run_job("fails", lambda st: 1 / 0, title="Job")
+
+    release = threading.Event()
+
+    def slow(state):
+        state.message = "working"
+        release.wait(10)
+        return "late"
+
+    seen = {}
+
+    def press_cancel():
+        dlg = window._job_dialog
+        seen["shown"] = dlg is not None and "working" in dlg.labelText()
+        dlg.canceled.emit()                  # (what the Cancel button sends)
+    QtCore.QTimer.singleShot(400, press_cancel)
+    with pytest.raises(JobCancelled):
+        window._run_job("slow", slow, title="Job", cancel="abandon")
+    release.set()
+    assert seen["shown"] and window._job_dialog is None
+
+    def steps(state):                       # stops by itself once cancelled
+        n = 0
+        while not state.cancelled and n < 200:
+            state.value = min(n, 5)
+            n += 1
+            threading.Event().wait(0.02)
+        return n
+    QtCore.QTimer.singleShot(400, lambda: window._job_dialog.canceled.emit())
+    n = window._run_job("steps", steps, title="Job", cancel="stop", maximum=5)
+    assert 0 < n < 200
+
+
+def test_solve_runs_in_the_background(window, app, monkeypatch):
+    import fea.gui.main_window as mw
+
+    monkeypatch.setattr(mw.SolveDialog, "exec", lambda self: True)
+    threads = []
+    real = window.project.prepare_solve
+
+    def prepare():
+        run = real()
+
+        def wrapped():
+            import threading
+            threads.append(threading.current_thread().name)
+            return run()
+        return wrapped
+    monkeypatch.setattr(window.project, "prepare_solve", prepare)
+    p = window.project
+    p.new_shape("box", length=100, width=40, height=20)
+    window._after_model_loaded()
+    faces = {e.tag: e.centroid for e in p.entities(2)}
+    p.add_fixture(2, [t for t, c in faces.items() if abs(c[0]) < 1e-6])
+    p.add_load("force", 2, [t for t, c in faces.items() if abs(c[0] - 100) < 1e-6], 1000, (0, 0, -1))
+    p.set_material(get_material("A36"))
+    p.generate_mesh(MeshSettings(size=8))
+    window.solve()
+    assert threads == ["fea-job"] and p.result_is_current and window.showing_results
