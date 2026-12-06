@@ -5,8 +5,14 @@ A :class:`Project` owns a Gmsh session and holds:
 * the geometry (opened from a file or built as a simple shape),
 * split lines that divide faces (3D) or edges (2D) so supports and loads can act on part of one,
 * fixtures and loads attached to geometric entities (points, edges, faces),
+* mesh controls (smaller elements on chosen points, edges or faces),
 * the assigned material, 2D thickness and plane stress/strain choice,
 * mesh settings and the resulting :class:`~fea.mesh.Mesh`.
+
+Every change is recorded, so it can be undone and redone (:meth:`Project.undo`), and the
+whole model can be saved to and opened from a ``.feaproj`` project file
+(:mod:`fea.gui.project_file`). Lengths are mm, forces N and stresses MPa throughout; the GUI
+converts for display (:mod:`fea.gui.units`).
 
 When the model is meshed, every fixture and load becomes a Gmsh physical group,
 so the mesh carries the node/element sets that :class:`~fea.boundary_conditions.LoadCase`
@@ -30,6 +36,7 @@ from ..mesh.gmsh_io import from_gmsh_model
 from ..mesh.mesh import Mesh
 from ..solver import StaticResult, solve_static
 from . import split_lines as _split
+from . import units
 from .split_lines import SplitLine
 
 __all__ = [
@@ -37,6 +44,7 @@ __all__ = [
     "Fixture",
     "Load",
     "SplitLine",
+    "MeshControl",
     "MeshSettings",
     "EntityInfo",
     "DisplayData",
@@ -44,6 +52,7 @@ __all__ = [
     "SHAPES",
 ]
 
+PROJECT_EXTENSION = ".feaproj"
 GEOMETRY_EXTENSIONS = (".step", ".stp", ".iges", ".igs", ".brep", ".xao", ".geo")
 STL_EXTENSIONS = (".stl",)
 SOLIDWORKS_EXTENSIONS = (".sldprt",)
@@ -51,8 +60,8 @@ MESH_EXTENSIONS = (".msh",)
 SUPPORTED_EXTENSIONS = GEOMETRY_EXTENSIONS + STL_EXTENSIONS + SOLIDWORKS_EXTENSIONS + MESH_EXTENSIONS
 
 OPEN_FILE_FILTER = (
-    "All supported (*.step *.stp *.iges *.igs *.brep *.geo *.stl *.sldprt *.msh);;"
-    "STEP (*.step *.stp);;IGES (*.iges *.igs);;SolidWorks part (*.sldprt);;STL (*.stl);;"
+    "All supported (*.feaproj *.step *.stp *.iges *.igs *.brep *.geo *.stl *.sldprt *.msh);;"
+    "FEA project (*.feaproj);;STEP (*.step *.stp);;IGES (*.iges *.igs);;SolidWorks part (*.sldprt);;STL (*.stl);;"
     "Gmsh geometry (*.geo);;Gmsh mesh (*.msh);;BREP (*.brep);;All files (*)"
 )
 
@@ -88,9 +97,10 @@ class EntityInfo:
 
     @property
     def label(self) -> str:
-        unit = {1: "mm", 2: "mm²", 3: "mm³"}.get(self.dim, "")
         if self.measure and self.dim > 0:
-            m = self.measure
+            quantity = {1: "length", 2: "area", 3: "volume"}[self.dim]
+            m = units.to_display(self.measure, quantity)
+            unit = units.unit(quantity)
             size = f"  ({m:,.0f} {unit})" if m >= 1000 else f"  ({m:.4g} {unit})"
         else:
             size = ""
@@ -170,22 +180,91 @@ class Load:
         return (self.magnitude * d / np.linalg.norm(d))[:ndim]
 
     @property
+    def quantity(self) -> str:
+        """Kind of number the magnitude is (for unit conversion): force, moment or stress."""
+        return {"force": "force", "moment": "moment"}.get(self.kind, "stress")
+
+    @property
     def unit(self) -> str:
+        """Unit of the magnitude in the model (N, N·mm or MPa)."""
         return {"force": "N", "moment": "N·mm"}.get(self.kind, "MPa")
 
     def describe(self) -> str:
+        """Text for the sidebar, in the current display units."""
+        mag = units.fmt(self.magnitude, self.quantity, 6)
         if self.location is not None:
-            at = ", ".join(f"{v:.4g}" for v in self.location)
-            return f"Force {self.magnitude:g} N {_direction_text(self.direction)} at point ({at})"
+            at = ", ".join(f"{units.to_display(v, 'length'):.4g}" for v in self.location)
+            return f"Force {mag} {_direction_text(self.direction)} at point ({at})"
         where = _entities_text(self.dim, self.tags)
         if self.kind == "moment":
-            return f"Moment {self.magnitude:g} N·mm about {_direction_text(self.direction)} on {where}"
+            return f"Moment {mag} about {_direction_text(self.direction)} on {where}"
         if self.kind == "pressure":
-            return f"Pressure {self.magnitude:g} MPa on {where}"
-        text = f"{self.kind.capitalize()} {self.magnitude:g} {self.unit} {_direction_text(self.direction)}"
+            return f"Pressure {mag} on {where}"
+        text = f"{self.kind.capitalize()} {mag} {_direction_text(self.direction)}"
         if self.per_item and len(self.tags) > 1:
-            text += f" per item (total {self.total_magnitude:g} N)"
+            text += f" per item (total {units.fmt(self.total_magnitude, 'force', 6)})"
         return f"{text} on {where}"
+
+
+@dataclass(frozen=True)
+class MeshControl:
+    """Smaller elements (``size`` mm) on and near the chosen points, edges or faces.
+
+    The element size grows smoothly from ``size`` at the entities to the model's element size
+    further away (like a SolidWorks mesh control).
+    """
+
+    name: str
+    dim: int
+    tags: tuple[int, ...]
+    size: float
+
+    def describe(self) -> str:
+        return f"Element size {units.fmt(self.size, 'length', 5)} on {_entities_text(self.dim, self.tags)}"
+
+
+@dataclass(frozen=True)
+class _State:
+    """One entry of the undo history: everything the user can change (no mesh or results)."""
+
+    fixtures: tuple
+    loads: tuple
+    split_lines: tuple
+    mesh_controls: tuple
+    material: Material | None
+    thickness: float
+    plane: str
+    mesh_settings: "MeshSettings"
+    gravity: tuple
+    counter: tuple
+    geometry: int = field(default=0, compare=False)   # geometry version the entity tags refer to
+
+
+def _change_text(before: _State, after: _State) -> str:
+    """Short description of what changed between two states ("add Fixture-2", "material", ...)."""
+    for attr in ("split_lines", "fixtures", "loads", "mesh_controls"):
+        a = {x.name: x for x in getattr(before, attr)}
+        b = {x.name: x for x in getattr(after, attr)}
+        added = [n for n in b if n not in a]
+        removed = [n for n in a if n not in b]
+        if added and removed and len(added) == len(removed):
+            return f"edit {', '.join(added)}"                  # renamed while editing
+        if added:
+            return f"add {', '.join(added)}"
+        if removed:
+            return f"delete {', '.join(removed)}"
+        edited = [n for n in b if a[n] != b[n]]
+        if edited:
+            return f"edit {', '.join(edited)}"
+    if before.material != after.material:
+        return "material"
+    if (before.thickness, before.plane) != (after.thickness, after.plane):
+        return "2D settings"
+    if before.mesh_settings != after.mesh_settings:
+        return "mesh settings"
+    if before.gravity != after.gravity:
+        return "gravity"
+    return "change"
 
 
 @dataclass(frozen=True)
@@ -256,6 +335,7 @@ class Project:
         self.fixtures: list[Fixture] = []
         self.loads: list[Load] = []
         self.split_lines: list[SplitLine] = []
+        self.mesh_controls: list[MeshControl] = []
         self.geometry_note = ""          # what the last split-line change did to fixtures / loads
         self._base_geometry: Path | None = None   # BREP of the geometry before any split line
         self._tmpdir: str | None = None
@@ -266,10 +346,11 @@ class Project:
         self.mesh: Mesh | None = None
         self.mesh_is_current = False
         self._mesh_only = False          # opened a .msh: no geometry to re-mesh
+        self._loaded_from: Path | None = None   # the file Gmsh read (e.g. the STEP made from a .sldprt)
         self._stl_source: Path | None = None
         self._stl_measures: tuple[float, float] | None = None
         self._preview = False
-        self._counter = {"fixture": 0, "load": 0, "split": 0}
+        self._counter = {"fixture": 0, "load": 0, "split": 0, "control": 0}
         self._fea_groups: list[tuple[int, int]] = []
         self.gravity_on = False
         self.gravity_direction: tuple[float, float, float] | None = None   # None: -y (2D) / -z (3D)
@@ -280,6 +361,15 @@ class Project:
         self.mesh_repair_note = ""       # set when folded elements had to be repaired
         self._version = 0               # bumped by every change; results remember the version
         self._result_version = -1
+        # undo / redo: _undo[-1] is the current state; geometry versions tell when entity tags
+        # changed (split lines), _snaps keeps a triangulation of each version to follow them
+        self._undo: list[_State] = []
+        self._redo: list[_State] = []
+        self._restoring = False
+        self._geometry_version = getattr(self, "_geometry_version", 0) + 1
+        self._snaps: dict[int, _split.Snapshot] = {}
+        self.project_path: Path | None = None      # the .feaproj file this model was saved to / opened from
+        self._saved_state: _State | None = None
 
     def close(self) -> None:
         """Finalize the Gmsh session (if this project started it)."""
@@ -307,6 +397,9 @@ class Project:
         if not p.is_file():
             raise FileNotFoundError(f"file not found: {p}")
         ext = p.suffix.lower()
+        if ext == PROJECT_EXTENSION:
+            self.open_project(p)
+            return
         if ext not in SUPPORTED_EXTENSIONS:
             raise ValueError(f"{p.name}: unsupported file type {ext!r}")
         if ext in SOLIDWORKS_EXTENSIONS:
@@ -326,6 +419,7 @@ class Project:
         except Exception as exc:
             self._reset_model()
             raise RuntimeError(f"Gmsh could not read {display_name}: {exc}") from exc
+        self._loaded_from = p
         if ext in STL_EXTENSIONS:
             self._stl_source = p
             self._make_stl_volume()
@@ -441,6 +535,7 @@ class Project:
                 self._reset_model()
                 raise ValueError(f"{display_name}: 2D models must lie in the x-y plane")
         self._ensure_preview()
+        self.reset_history()
 
     # ------------------------------------------------------------------ queries
     def bounding_box(self) -> tuple[np.ndarray, np.ndarray]:
@@ -546,6 +641,8 @@ class Project:
             return list(range(0, self.model_dim))
         if what in ("roller", "hinge", "split"):
             return [boundary]
+        if what == "control":
+            return list(range(0, self.model_dim))
         if what == "force":
             return [0, boundary]
         if what == "moment":
@@ -691,29 +788,90 @@ class Project:
         self._changed()
         return load
 
+    def _items_of(self, item) -> list:
+        if isinstance(item, Fixture):
+            return self.fixtures
+        if isinstance(item, Load):
+            return self.loads
+        if isinstance(item, MeshControl):
+            return self.mesh_controls
+        raise TypeError(f"not a fixture, load, split line or mesh control: {item!r}")
+
     def replace_item(self, old, new) -> None:
-        """Replace a fixture, load or split line (after editing)."""
+        """Replace a fixture, load, split line or mesh control (after editing)."""
         if isinstance(old, SplitLine):
             self._rebuild_geometry([new if s is old else s for s in self.split_lines])
             return
-        items = self.fixtures if isinstance(old, Fixture) else self.loads
+        items = self._items_of(old)
         items[items.index(old)] = new
+        if isinstance(new, MeshControl):
+            self.mesh_is_current = False
         self._changed()
 
     def remove_item(self, item) -> None:
         if isinstance(item, SplitLine):
             self._rebuild_geometry([s for s in self.split_lines if s is not item])
             return
-        (self.fixtures if isinstance(item, Fixture) else self.loads).remove(item)
+        self._items_of(item).remove(item)
+        if isinstance(item, MeshControl):
+            self.mesh_is_current = False
         self._changed()
 
     def add_item(self, item) -> None:
-        """Add an already-built Fixture, Load or SplitLine (from the ``make_*`` methods)."""
+        """Add an already-built Fixture, Load, SplitLine or MeshControl (from the ``make_*`` methods)."""
         if isinstance(item, SplitLine):
             self._apply_split(item)
             return
-        (self.fixtures if isinstance(item, Fixture) else self.loads).append(item)
+        self._items_of(item).append(item)
+        if isinstance(item, MeshControl):
+            self.mesh_is_current = False
         self._changed()
+
+    # ------------------------------------------------------------------ mesh controls
+    def make_mesh_control(self, dim: int, tags, size: float, name: str | None = None) -> MeshControl:
+        """Build (and check) a mesh control: elements of ``size`` mm on the selected entities."""
+        if self._mesh_only:
+            raise ValueError("a model opened from a .msh file has no geometry to re-mesh")
+        tags = self._check_entities(dim, tags, self.allowed_dims("control"), "mesh control")
+        size = float(size)
+        if not (math.isfinite(size) and size > 0):
+            raise ValueError("the element size must be a positive number")
+        if size >= self.size:
+            raise ValueError("the element size is bigger than the part")
+        return MeshControl(name or self._next_name("control", "Mesh control"), dim, tags, size)
+
+    def add_mesh_control(self, dim: int, tags, size: float, name: str | None = None) -> MeshControl:
+        """Smaller elements (``size`` mm) on and near the selected points / edges / faces."""
+        mc = self.make_mesh_control(dim, tags, size, name)
+        self.add_item(mc)
+        return mc
+
+    def _control_field(self, mc: MeshControl, coarse: float) -> list[int]:
+        """Gmsh size fields (Distance + Threshold) for one mesh control; returns their tags."""
+        fld = self._gmsh.model.mesh.field
+        h = mc.size
+        coarse = max(coarse, h)
+        extent = 0.0
+        for t in mc.tags:
+            b = self._gmsh.model.getBoundingBox(mc.dim, int(t))
+            extent = max(extent, float(np.linalg.norm(np.subtract(b[3:], b[:3]))))
+        d = fld.add("Distance")
+        fld.setNumbers(d, {0: "PointsList", 1: "CurvesList", 2: "SurfacesList"}[mc.dim], [int(t) for t in mc.tags])
+        spacing = 0.0
+        if mc.dim > 0:
+            # points sampled on each curve / surface (per direction) to measure the distance
+            limit = 1000 if mc.dim == 1 else 150
+            n = int(np.clip(math.ceil(2.0 * extent / h), 20, limit))
+            fld.setNumber(d, "Sampling", n)
+            spacing = extent / n
+        t = fld.add("Threshold")
+        fld.setNumber(t, "InField", d)
+        fld.setNumber(t, "SizeMin", h)
+        fld.setNumber(t, "SizeMax", coarse)
+        dist_min = 0.5 * spacing
+        fld.setNumber(t, "DistMin", dist_min)
+        fld.setNumber(t, "DistMax", dist_min + max(coarse - h, 0.0) / 0.5 + 1e-9 * self.size)  # gentle growth
+        return [d, t]
 
     # ------------------------------------------------------------------ split lines
     def split_unavailable_reason(self) -> str | None:
@@ -820,7 +978,7 @@ class Project:
             raise ValueError(reason)
         self._ensure_preview()
         self._save_base_geometry()
-        old = _split.snapshot(self._gmsh, self.model_dim - 1, self.size)
+        old = self._current_snapshot()
         try:
             self._imprint(split, old)
         except _split.SplitMissed:
@@ -839,8 +997,7 @@ class Project:
                 raise RuntimeError("no saved geometry to rebuild from")
             return
         gmsh = self._gmsh
-        self._ensure_preview()
-        old = _split.snapshot(gmsh, self.model_dim - 1, self.size)
+        old = self._current_snapshot()
         gmsh.clear()
         gmsh.model.add("fea")
         self._fea_groups = []
@@ -885,12 +1042,161 @@ class Project:
 
         self.fixtures = [f for f in map(moved, self.fixtures) if f is not None]
         self.loads = [ld for ld in map(moved, self.loads) if ld is not None]
+        self.mesh_controls = [c for c in map(moved, self.mesh_controls) if c is not None]
+        self._snaps.setdefault(self._geometry_version, old)
+        self._geometry_version += 1
+        self._snaps[self._geometry_version] = new
         self.geometry_note = (f"removed {', '.join(dropped)}: its faces / edges no longer exist"
                               if dropped else "")
         self._changed()
 
     def _changed(self) -> None:
         self._version += 1
+        self._record()
+
+    # ------------------------------------------------------------------ undo / redo
+    _MAX_UNDO = 100
+
+    def _state(self) -> _State:
+        return _State(tuple(self.fixtures), tuple(self.loads), tuple(self.split_lines), tuple(self.mesh_controls),
+                      self.material, self.thickness, self.plane, self.mesh_settings,
+                      (self.gravity_on, self.gravity_direction, self.gravity_magnitude),
+                      tuple(sorted(self._counter.items())), self._geometry_version)
+
+    def reset_history(self) -> None:
+        """Forget the undo history; the current model becomes the first state."""
+        self._undo = [self._state()] if self.has_model else []
+        self._redo = []
+        self._prune_snapshots()
+
+    def _record(self) -> None:
+        if self._restoring or not self.has_model:
+            return
+        st = self._state()
+        if self._undo and self._undo[-1] == st:      # nothing the user sees changed
+            self._undo[-1] = st                      # (but keep the current geometry version)
+            return
+        self._undo.append(st)
+        del self._undo[:-self._MAX_UNDO]
+        self._redo.clear()
+        self._prune_snapshots()
+
+    def _prune_snapshots(self) -> None:
+        keep = {s.geometry for s in self._undo + self._redo} | {self._geometry_version}
+        for k in [k for k in self._snaps if k not in keep]:
+            del self._snaps[k]
+
+    @property
+    def can_undo(self) -> bool:
+        return len(self._undo) > 1
+
+    @property
+    def can_redo(self) -> bool:
+        return bool(self._redo)
+
+    def undo_text(self) -> str:
+        """What :meth:`undo` would take back, e.g. "add Fixture-2" ("" if nothing)."""
+        return _change_text(self._undo[-2], self._undo[-1]) if self.can_undo else ""
+
+    def redo_text(self) -> str:
+        return _change_text(self._undo[-1], self._redo[-1]) if self.can_redo else ""
+
+    def undo(self) -> str:
+        """Take back the last change (fixture, load, split line, material, settings, ...).
+
+        Returns what was undone. The mesh and results are not part of the history: if the
+        change touched the geometry or mesh settings the model has to be meshed again.
+        """
+        if not self.can_undo:
+            raise ValueError("nothing to undo")
+        text = self.undo_text()
+        current = self._undo.pop()
+        self._redo.append(current)
+        self._undo[-1] = self._restore(self._undo[-1])
+        return text
+
+    def redo(self) -> str:
+        if not self.can_redo:
+            raise ValueError("nothing to redo")
+        text = self.redo_text()
+        self._undo.append(self._restore(self._redo.pop()))
+        return text
+
+    def _current_snapshot(self) -> _split.Snapshot:
+        """Triangulation of the current geometry (cached per geometry version)."""
+        snap = self._snaps.get(self._geometry_version)
+        if snap is None:
+            self._ensure_preview()
+            snap = _split.snapshot(self._gmsh, self.model_dim - 1, self.size)
+            self._snaps[self._geometry_version] = snap
+        return snap
+
+    def _restore(self, st: _State) -> _State:
+        """Make ``st`` the current model state; returns it with today's geometry version / tags."""
+        self._restoring = True
+        try:
+            groups = [list(st.fixtures), list(st.loads), list(st.mesh_controls)]
+            if st.geometry != self._geometry_version:
+                # the split lines differ: rebuild that geometry and find each item's entities
+                # again from points on them (entity numbers are not stable across rebuilds)
+                snap = self._snaps.get(st.geometry)
+                if snap is None:
+                    raise RuntimeError("the geometry of that step is no longer available")
+                anchored = [[(it, None if getattr(it, "location", None) is not None or it.dim < 0
+                              else _split.anchor_points(snap, it.dim, it.tags)) for it in g] for g in groups]
+                self._rebuild_geometry(list(st.split_lines), quiet=True)
+                new = self._current_snapshot()
+                groups = []
+                for g in anchored:
+                    out = []
+                    for it, pts in g:
+                        if pts is None:
+                            out.append(it)
+                            continue
+                        tags = tuple(sorted(_split.entities_at(new, it.dim, pts)))
+                        if tags:
+                            out.append(it if tags == tuple(it.tags) else replace(it, tags=tags))
+                    groups.append(out)
+            before = (self.mesh_settings, tuple(self.mesh_controls))
+            self.fixtures, self.loads, self.mesh_controls = groups
+            self.material = st.material
+            self.thickness, self.plane = st.thickness, st.plane
+            self.mesh_settings = st.mesh_settings
+            self.gravity_on, self.gravity_direction, self.gravity_magnitude = st.gravity
+            self._counter = dict(st.counter)
+            if (self.mesh_settings, tuple(self.mesh_controls)) != before:
+                self.mesh_is_current = False
+            self.geometry_note = ""
+            self._version += 1
+        finally:
+            self._restoring = False
+        restored = self._state()
+        self._prune_snapshots()
+        return restored
+
+    # ------------------------------------------------------------------ project files
+    @property
+    def is_modified(self) -> bool:
+        """True if the model changed since it was last saved or opened as a project."""
+        if not self.has_model:
+            return False
+        return self._saved_state is None or self._state() != self._saved_state
+
+    def mark_saved(self) -> None:
+        self._saved_state = self._state() if self.has_model else None
+
+    def save_project(self, path: str | os.PathLike) -> Path:
+        """Save the model (geometry, split lines, fixtures, loads, material, mesh settings and
+        controls) to a ``.feaproj`` file. The mesh and results are not saved."""
+        from .project_file import save
+
+        return save(self, path)
+
+    def open_project(self, path: str | os.PathLike) -> None:
+        """Open a ``.feaproj`` file saved by :meth:`save_project`."""
+        from .project_file import load
+
+        load(self, path)
 
     @property
     def result_is_current(self) -> bool:
@@ -1067,27 +1373,43 @@ class Project:
                      ("Mesh.MeshSizeMax", "Mesh.MeshSizeMin", "Mesh.RecombineAll",
                       "Mesh.MeshSizeFromCurvature", "Mesh.Algorithm", "Mesh.MeshSizeExtendFromBoundary",
                       "Mesh.MeshSizeFromPoints")}
-            views, field = [], None
+            views, fields = [], []
             try:
                 gmsh.option.setNumber("Mesh.MeshSizeMax", size)
                 gmsh.option.setNumber("Mesh.MeshSizeMin", 0)
                 # elements per 2*pi of curvature; off for STL, whose facet edges look like sharp
                 # "curvature" and would refine holes and fillets far too much (3x the elements)
                 gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0 if self._stl_source is not None else 12)
+                fld = gmsh.model.mesh.field
+                background = []                # size fields; the smallest size wins
+                coarse = size
                 if size_field is not None:     # adaptive: element sizes come from a background field
                     v = gmsh.view.add("fea_target_size")
                     for code, count, values in size_field:
                         gmsh.view.addListData(v, code, count, values)
                     views.append(v)
-                    field = gmsh.model.mesh.field.add("PostView")
-                    gmsh.model.mesh.field.setNumber(field, "ViewTag", v)
-                    gmsh.model.mesh.field.setAsBackgroundMesh(field)
+                    pv_field = fld.add("PostView")
+                    fields.append(pv_field)
+                    fld.setNumber(pv_field, "ViewTag", v)
+                    background.append(pv_field)
                     for k in ("Mesh.MeshSizeExtendFromBoundary", "Mesh.MeshSizeFromPoints",
                               "Mesh.MeshSizeFromCurvature"):
                         gmsh.option.setNumber(k, 0)
                     if size_limits is not None:
                         gmsh.option.setNumber("Mesh.MeshSizeMin", size_limits[0])
                         gmsh.option.setNumber("Mesh.MeshSizeMax", size_limits[1])
+                        coarse = size_limits[1]
+                for mc in self.mesh_controls:  # mesh controls: finer elements near chosen entities
+                    tags = self._control_field(mc, coarse)
+                    fields.extend(tags)
+                    background.append(tags[-1])
+                if len(background) > 1:
+                    smallest = fld.add("Min")
+                    fields.append(smallest)
+                    fld.setNumbers(smallest, "FieldsList", background)
+                    background = [smallest]
+                if background:
+                    fld.setAsBackgroundMesh(background[0])
                 if self.model_dim == 2 and s.quads:
                     gmsh.option.setNumber("Mesh.RecombineAll", 1)
                     gmsh.option.setNumber("Mesh.Algorithm", 8)   # frontal-Delaunay for quads
@@ -1108,8 +1430,8 @@ class Project:
             finally:
                 for k, v in saved.items():
                     gmsh.option.setNumber(k, v)
-                if field is not None:
-                    gmsh.model.mesh.field.remove(field)   # also stops it being the background field
+                for f in reversed(fields):
+                    gmsh.model.mesh.field.remove(f)       # also stops it being the background field
                 for v in views:
                     gmsh.view.remove(v)
         self._preview = False
@@ -1493,7 +1815,7 @@ class Project:
         if self.mesh is None:
             out.append(("warning", "Not meshed yet (Mesh button)"))
         elif not self.mesh_is_current:
-            out.append(("warning", "Mesh settings changed: re-mesh"))
+            out.append(("warning", "Mesh settings or controls changed: re-mesh"))
         else:
             report = self.mesh.check()
             out.append(("ok" if report.ok else "warning",
@@ -1509,8 +1831,9 @@ class Project:
                 t = self.characteristic_thickness()
                 h = self.mesh_settings.size or self.default_mesh_size()
                 if h > 0.75 * t:
-                    out.append(("warning", f"Elements ({h:.3g} mm) are coarse for the ~{t:.3g} mm thick "
-                                           f"section: use about {t / 2:.2g} mm or less"))
+                    out.append(("warning", f"Elements ({units.fmt(h, 'length', 3)}) are coarse for the "
+                                           f"~{units.fmt(t, 'length', 3)} thick section: use about "
+                                           f"{units.fmt(t / 2, 'length', 2)} or less"))
         if self.result is None:
             out.append(("warning", "Not solved yet (Solve button)"))
         elif not self.result_is_current:
@@ -1524,5 +1847,5 @@ class Project:
     def summary_lines(self) -> list[str]:
         lines = [f"{self.name}: {self.model_dim}D model"]
         if self.model_dim == 2:
-            lines.append(f"thickness {self.thickness:g} mm, plane {self.plane}")
+            lines.append(f"thickness {units.fmt(self.thickness, 'length', 6)}, plane {self.plane}")
         return lines

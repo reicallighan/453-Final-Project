@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 import traceback
 from dataclasses import replace
 from pathlib import Path
@@ -11,6 +12,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .dialogs import (
     FixtureDialog,
     LoadDialog,
+    MeshControlDialog,
     SplitLineDialog,
     MaterialLibraryDialog,
     MeshDialog,
@@ -22,8 +24,14 @@ from .dialogs import (
     ReportDialog,
     SolveDialog,
 )
-from .project import DIM_NAMES, OPEN_FILE_FILTER, SOLIDWORKS_EXTENSIONS, Fixture, Load, Project, SplitLine
-from .viewer import COLOR_FIXTURE, COLOR_LOAD, COLOR_SCHEMES, COLOR_SPLIT, ModelViewer, auto_scale
+from . import units
+from .project import (DIM_NAMES, OPEN_FILE_FILTER, PROJECT_EXTENSION, SOLIDWORKS_EXTENSIONS, Fixture, Load,
+                      MeshControl, Project, SplitLine)
+from .viewer import (COLOR_CONTROL, COLOR_FIXTURE, COLOR_LOAD, COLOR_SCHEMES, COLOR_SPLIT, ModelViewer,
+                     auto_scale)
+
+#: sidebar item kinds that can be edited and deleted
+_EDITABLE = ("fixture", "load", "split", "control")
 
 ROLE_ITEM = QtCore.Qt.UserRole + 1
 
@@ -91,10 +99,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.showing_results = False
         self._scale: float | None = None
         self._thread: QtCore.QThread | None = None
+        self._ask_to_save = not off_screen      # "save changes?" when a model would be replaced / closed
+        self._section_timer = QtCore.QTimer(self)
+        self._section_timer.setSingleShot(True)
+        self._section_timer.setInterval(60)
+        self._section_timer.timeout.connect(self._show_results)
         self._build_actions()
         self._build_sidebar()
         self.statusBar().showMessage("Open a model or create a new shape to begin.")
         self.viewer.selectionChanged.connect(self._on_view_selection)
+        self.viewer.probed.connect(self._on_probe)
         self.refresh()
 
     # ------------------------------------------------------------------ UI construction
@@ -115,7 +129,26 @@ class MainWindow(QtWidgets.QMainWindow):
             return a
 
         self.act_open = action("Open...", self.open_file, _icon_from_text("O", "#5a6270"), "Ctrl+O",
-                               "Open STEP, IGES, SolidWorks part, STL, Gmsh .geo/.msh")
+                               "Open a saved project (.feaproj) or a STEP, IGES, SolidWorks part, STL, "
+                               "Gmsh .geo/.msh file")
+        self.act_save = action("Save", self.save_project, _icon_from_text("↓", "#5a6270"), "Ctrl+S",
+                               "Save the project (geometry, split lines, fixtures, loads, material, mesh "
+                               "settings) to a .feaproj file")
+        self.act_save_as = action("Save as...", lambda: self.save_project(ask=True), shortcut="Ctrl+Shift+S",
+                                  tip="Save the project to a new .feaproj file")
+        style = self.style()
+        self.act_undo = action("Undo", self.undo, style.standardIcon(QtWidgets.QStyle.SP_ArrowBack), "Ctrl+Z",
+                               "Undo the last change")
+        self.act_redo = action("Redo", self.redo, style.standardIcon(QtWidgets.QStyle.SP_ArrowForward), "Ctrl+Y",
+                               "Redo the change that was undone")
+        self.act_redo.setShortcuts([QtGui.QKeySequence("Ctrl+Y"), QtGui.QKeySequence("Ctrl+Shift+Z")])
+        self.act_control = action("Mesh control...", self.add_mesh_control, _icon_from_text("#", COLOR_CONTROL),
+                                  "Ctrl+Shift+G", "Smaller elements on chosen points, edges or faces")
+        self.act_picture = action("Save picture...", self.save_picture, shortcut="Ctrl+P",
+                                  tip="Save the 3D view as a PNG / JPG picture")
+        self.act_report = action("Save report...", self.save_report, shortcut="Ctrl+Shift+R",
+                                 tip="Save an analysis report (PDF or HTML) with the model, loads, results "
+                                     "and checks")
         self.act_new = action("New shape...", self.new_shape, _icon_from_text("N", "#5a6270"), "Ctrl+N",
                               "Create a rectangle, plate with hole, box or cylinder")
         self.act_split = action("Split line", self.add_split_line, _icon_from_text("/", COLOR_SPLIT), "Ctrl+K",
@@ -135,8 +168,11 @@ class MainWindow(QtWidgets.QMainWindow):
                                "Automatic mesh convergence: refine and re-solve until results settle")
         self.act_reset = action("Reset view", self.viewer.reset_view, _icon_from_text("R", "#5a6270"), "R",
                                 "Fit the model in the view")
-        for a in (self.act_open, self.act_new):
+        for a in (self.act_open, self.act_new, self.act_save):
             tb.addAction(a)
+        for a in (self.act_undo, self.act_redo):      # icons only: their text names the change
+            tb.addAction(a)
+            tb.widgetForAction(a).setToolButtonStyle(QtCore.Qt.ToolButtonIconOnly)
         tb.addSeparator()
         tb.addWidget(QtWidgets.QLabel("  Select: "))
         self.mode_group = QtGui.QActionGroup(self)
@@ -158,19 +194,38 @@ class MainWindow(QtWidgets.QMainWindow):
         m = self.menuBar().addMenu("&File")
         m.addAction(self.act_open)
         m.addAction(self.act_new)
+        m.addAction(self.act_save)
+        m.addAction(self.act_save_as)
+        m.addSeparator()
+        m.addAction(self.act_picture)
+        m.addAction(self.act_report)
         m.addSeparator()
         m.addAction(action("Open in Gmsh GUI", self.open_in_gmsh, tip="Inspect the model in Gmsh's own window"))
         m.addSeparator()
         m.addAction(action("Exit", self.close, shortcut="Ctrl+Q"))
+        m = self.menuBar().addMenu("&Edit")
+        m.addAction(self.act_undo)
+        m.addAction(self.act_redo)
         m = self.menuBar().addMenu("&Model")
-        for a in (self.act_split, self.act_fix, self.act_load, self.act_mat, self.act_mesh, self.act_solve,
-                  self.act_conv):
+        for a in (self.act_split, self.act_fix, self.act_load, self.act_mat, self.act_mesh, self.act_control,
+                  self.act_solve, self.act_conv):
             m.addAction(a)
         m.addAction(action("2D settings (thickness)...", self.model_settings))
         m = self.menuBar().addMenu("&View")
         m.addAction(self.act_reset)
         for dim in (2, 1, 0):
             m.addAction(self.mode_actions[dim])
+        m.addSeparator()
+        um = m.addMenu("Units")
+        self.units_group = QtGui.QActionGroup(self)
+        self.unit_actions = {}
+        for key, label in units.SYSTEMS.items():
+            a = QtGui.QAction(label, self, checkable=True)
+            a.setChecked(units.system() == key)
+            a.triggered.connect(lambda _c=False, k=key: self.set_units(k))
+            self.units_group.addAction(a)
+            self.unit_actions[key] = a
+            um.addAction(a)
 
     def _build_sidebar(self) -> None:
         dock = QtWidgets.QDockWidget("Model", self)
@@ -221,6 +276,60 @@ class MainWindow(QtWidgets.QMainWindow):
         for key, label in COLOR_SCHEMES.items():
             self.colors_combo.addItem(label, key)
         self.colors_combo.currentIndexChanged.connect(lambda _i: self._show_results())
+        # section view (3D): cut the part with a plane to see inside
+        self.section_box = QtWidgets.QCheckBox("Section")
+        self.section_box.setToolTip("Cut the part with a plane to see the results inside (3D)")
+        self.section_axis = QtWidgets.QComboBox()
+        self.section_axis.addItems(["X", "Y", "Z"])
+        self.section_flip = QtWidgets.QCheckBox("Flip")
+        self.section_flip.setToolTip("Keep the other side of the cut")
+        self.section_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.section_slider.setRange(0, 200)
+        self.section_slider.setValue(100)
+        self.section_label = QtWidgets.QLabel()
+        self.section_label.setMinimumWidth(80)
+        self.section_box.toggled.connect(lambda _c: self._section_changed())
+        self.section_axis.currentIndexChanged.connect(lambda _i: self._section_changed())
+        self.section_flip.toggled.connect(lambda _c: self._section_changed())
+        self.section_slider.valueChanged.connect(lambda _v: self._section_changed())
+        sec_top = QtWidgets.QHBoxLayout()
+        sec_top.addWidget(self.section_box)
+        sec_top.addWidget(self.section_axis)
+        sec_top.addWidget(self.section_flip)
+        sec_top.addStretch(1)
+        sec_row = QtWidgets.QHBoxLayout()
+        sec_row.addWidget(self.section_slider, 1)
+        sec_row.addWidget(self.section_label)
+        self.section_widgets = (self.section_axis, self.section_flip, self.section_slider, self.section_label)
+        # probe: click the part to read the values there
+        self.probe_btn = QtWidgets.QPushButton("Probe")
+        self.probe_btn.setCheckable(True)
+        self.probe_btn.setToolTip("Then click the part to read the result there (nearest node)")
+        self.probe_btn.toggled.connect(self._probe_toggled)
+        clear = QtWidgets.QPushButton("Clear")
+        clear.setToolTip("Remove all probes")
+        clear.clicked.connect(self._clear_probes)
+        probe_row = QtWidgets.QHBoxLayout()
+        probe_row.addWidget(self.probe_btn)
+        probe_row.addWidget(clear)
+        self.probe_list = QtWidgets.QListWidget()
+        self.probe_list.setMaximumHeight(78)
+        self.probe_list.setVisible(False)
+        self.probe_list.setContextMenuPolicy(QtCore.Qt.ActionsContextMenu)
+        copy = QtGui.QAction("Copy all", self.probe_list)
+        copy.triggered.connect(lambda: QtWidgets.QApplication.clipboard().setText(
+            "\n".join(self.probe_list.item(i).text() for i in range(self.probe_list.count()))))
+        self.probe_list.addAction(copy)
+        export_row = QtWidgets.QHBoxLayout()
+        pic = QtWidgets.QPushButton("Picture...")
+        pic.setToolTip("Save the view as a picture")
+        pic.clicked.connect(self.save_picture)
+        rep_btn = QtWidgets.QPushButton("Report...")
+        rep_btn.setToolTip("Save an analysis report (PDF or HTML)")
+        rep_btn.clicked.connect(self.save_report)
+        export_row.addWidget(QtWidgets.QLabel("Save:"))
+        export_row.addWidget(pic)
+        export_row.addWidget(rep_btn)
         row = QtWidgets.QHBoxLayout()
         self.view_btn = QtWidgets.QPushButton("Model view")
         self.view_btn.clicked.connect(self._toggle_view)
@@ -236,6 +345,11 @@ class MainWindow(QtWidgets.QMainWindow):
         form.addRow("Colors", self.colors_combo)
         form.addRow(self.deformed, self.scale_spin)
         form.addRow(self.edges_box, self.minmax_box)
+        form.addRow(sec_top)
+        form.addRow(sec_row)
+        form.addRow(probe_row)
+        form.addRow(self.probe_list)
+        form.addRow(export_row)
         form.addRow(row)
         box.setVisible(False)
         self.results_box = box
@@ -246,8 +360,17 @@ class MainWindow(QtWidgets.QMainWindow):
         p = self.project
         has = p.has_model
         for a in (self.act_split, self.act_fix, self.act_load, self.act_mat, self.act_mesh, self.act_solve,
-                  self.act_conv, self.act_reset):
+                  self.act_conv, self.act_reset, self.act_save, self.act_save_as, self.act_picture,
+                  self.act_control):
             a.setEnabled(has)
+        self.act_control.setEnabled(has and not p.is_mesh_only)
+        self.act_report.setEnabled(p.result_is_current)
+        self.act_undo.setEnabled(p.can_undo)
+        self.act_redo.setEnabled(p.can_redo)
+        self.act_undo.setText(f"Undo {p.undo_text()}" if p.can_undo else "Undo")
+        self.act_redo.setText(f"Redo {p.redo_text()}" if p.can_redo else "Redo")
+        self.act_undo.setToolTip(self.act_undo.text() + " (Ctrl+Z)")
+        self.act_redo.setToolTip(self.act_redo.text() + " (Ctrl+Y)")
         if self.showing_results and not p.result_is_current:
             self.showing_results = False      # the model changed: back to the model view
             redraw = True
@@ -261,9 +384,16 @@ class MainWindow(QtWidgets.QMainWindow):
             self.viewer.refresh_annotations()
         self.results_box.setVisible(p.result_is_current)
         self.view_btn.setText("Model view" if self.showing_results else "Results view")
+        three_d = p.result_is_current and p.result.mesh.dim == 3
+        self.section_box.setEnabled(three_d)
+        for w in self.section_widgets:
+            w.setEnabled(three_d and self.section_box.isChecked())
+        if not self.showing_results and self.probe_btn.isChecked():
+            self.probe_btn.setChecked(False)
         self._fill_tree()
         self._fill_checks()
-        self.setWindowTitle(f"MEGN453 FEA - {p.name}" if has else "MEGN453 FEA")
+        name = p.project_path.name if p.project_path is not None else p.name
+        self.setWindowTitle(f"MEGN453 FEA - {name}{' *' if p.is_modified else ''}" if has else "MEGN453 FEA")
 
     def _fill_tree(self) -> None:
         p = self.project
@@ -292,12 +422,14 @@ class MainWindow(QtWidgets.QMainWindow):
         if p.has_model:
             child(model, p.name, ("model", None), str(p.source_path or "built-in shape"))
             lo, hi = p.bounding_box()
-            child(model, f"{p.model_dim}D, size {hi[0]-lo[0]:.4g} × {hi[1]-lo[1]:.4g}"
-                         + (f" × {hi[2]-lo[2]:.4g}" if p.model_dim == 3 else "") + " mm", ("model", None))
+            ext = units.to_display(hi - lo, "length")
+            child(model, f"{p.model_dim}D, size {ext[0]:.4g} × {ext[1]:.4g}"
+                         + (f" × {ext[2]:.4g}" if p.model_dim == 3 else "") + f" {units.unit('length')}",
+                  ("model", None))
             counts = ", ".join(f"{len(p.entities(d))} {DIM_NAMES[d].lower()}s" for d in range(p.model_dim, -1, -1))
             child(model, counts, ("model", None))
             if p.model_dim == 2:
-                child(model, f"Thickness {p.thickness:g} mm, plane {p.plane}", ("settings", None),
+                child(model, f"Thickness {units.fmt(p.thickness, 'length', 6)}, plane {p.plane}", ("settings", None),
                       "Double-click to change")
         else:
             child(model, "(no model)")
@@ -309,8 +441,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if p.material:
             m = p.material
             child(mat, m.name, ("material", None))
-            child(mat, f"E = {m.E:,.0f} MPa, ν = {m.nu:g}", ("material", None))
-            child(mat, f"G = {m.G:,.0f} MPa, Sy = {m.yield_strength:,.0f} MPa", ("material", None))
+            S = units.unit("stress")
+            child(mat, f"E = {units.to_display(m.E, 'stress'):,.0f} {S}, ν = {m.nu:g}", ("material", None))
+            child(mat, f"G = {units.to_display(m.G, 'stress'):,.0f} {S}, "
+                       f"Sy = {units.to_display(m.yield_strength, 'stress'):,.0f} {S}", ("material", None))
         else:
             child(mat, "(none - double-click to choose)", ("material", None))
         fx = section(f"Fixtures ({len(p.fixtures)})", _icon_from_text("F", COLOR_FIXTURE))
@@ -321,9 +455,13 @@ class MainWindow(QtWidgets.QMainWindow):
             child(ld, f"{item.name}: {item.describe()}", ("load", item), "Double-click to edit, Delete to remove")
         ms = section("Mesh", _icon_from_text("#", "#008a17"))
         s = p.mesh_settings
-        size = f"{s.size:g} mm" if s.size else (f"auto ({p.default_mesh_size():g} mm)" if p.has_model else "auto")
+        size = units.fmt(s.size, "length", 6) if s.size else \
+            (f"auto ({units.fmt(p.default_mesh_size(), 'length', 4)})" if p.has_model else "auto")
         child(ms, f"Size {size}, {'quadratic' if s.order == 2 else 'linear'}"
                   + (", quads" if s.quads and p.model_dim == 2 else ""), ("mesh", None))
+        for mc in p.mesh_controls:
+            c = child(ms, f"{mc.name}: {mc.describe()}", ("control", mc), "Double-click to edit, Delete to remove")
+            c.setIcon(0, _icon_from_text("#", COLOR_CONTROL))
         if p.mesh is not None:
             if p.mesh_note:
                 child(ms, f"Mesh from {p.mesh_note}", ("convergence", None))
@@ -342,14 +480,15 @@ class MainWindow(QtWidgets.QMainWindow):
             vm, _ = r.peak("von Mises stress")
             fos, _ = r.peak("Factor of safety")
             pr = r.principal
-            child(rs, f"Max displacement {d:.4g} mm{stale}", ("results", "Displacement magnitude"))
-            child(rs, f"Max von Mises {vm:.4g} MPa", ("results", "von Mises stress"))
+            child(rs, f"Max displacement {units.fmt(d, 'length')}{stale}", ("results", "Displacement magnitude"))
+            child(rs, f"Max von Mises {units.fmt(vm, 'stress')}", ("results", "von Mises stress"))
             child(rs, f"Min factor of safety {fos:.3g}" + ("  (YIELDS)" if fos < 1 else ""),
                   ("results", "Factor of safety"))
-            child(rs, f"σ1 max {pr[:, 0].max():.4g} MPa, σ3 min {pr[:, 2].min():.4g} MPa",
+            child(rs, f"σ1 max {units.fmt(pr[:, 0].max(), 'stress')}, σ3 min {units.fmt(pr[:, 2].min(), 'stress')}",
                   ("results", "Max principal stress (σ1)"))
-            R = r.reactions.sum(axis=0)
-            child(rs, "Reactions ΣR = (" + ", ".join(f"{x:.4g}" for x in R) + ") N", ("report", None))
+            R = units.to_display(r.reactions.sum(axis=0), "force")
+            child(rs, "Reactions ΣR = (" + ", ".join(f"{x:.4g}" for x in R) + f") {units.unit('force')}",
+                  ("report", None))
             if p.convergence is not None and p.result_is_current:
                 st = p.convergence
                 child(rs, ("✓ Converged" if st.converged else "⚠ Not converged") + f" in {len(st.steps)} meshes",
@@ -403,6 +542,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _after_model_loaded(self) -> None:
         self._close_item_dialog()
+        self.showing_results = False
+        self.viewer.clear_probes()
+        self.probe_list.clear()
         self.refresh(redraw=True, reset_camera=True)
         self.set_selection_mode(1 if self.project.model_dim == 2 else 2)
         p = self.project
@@ -411,9 +553,49 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"{len(p.entities(d))} {DIM_NAMES[d].lower()}s" for d in range(p.model_dim, -1, -1)), 10000)
 
     # ------------------------------------------------------------------ file
+    def _maybe_save(self) -> bool:
+        """Offer to save unsaved changes; False if the user cancelled."""
+        p = self.project
+        if not self._ask_to_save or not p.is_modified or self.testAttribute(QtCore.Qt.WA_DontShowOnScreen):
+            return True                  # (a hidden window - tests, smoke test - never asks)
+        name = p.project_path.name if p.project_path is not None else p.name
+        answer = QtWidgets.QMessageBox.question(
+            self, "Save changes?", f"Save the changes to {name} first?",
+            QtWidgets.QMessageBox.Save | QtWidgets.QMessageBox.Discard | QtWidgets.QMessageBox.Cancel,
+            QtWidgets.QMessageBox.Save)
+        if answer == QtWidgets.QMessageBox.Cancel:
+            return False
+        if answer == QtWidgets.QMessageBox.Save:
+            return self.save_project()
+        return True
+
+    def save_project(self, ask: bool = False) -> bool:
+        """Save to the current .feaproj file (or ask for one). Returns True when saved."""
+        p = self.project
+        if not self._require_model():
+            return False
+        path = p.project_path
+        if ask or path is None:
+            start = str(path or Path.home() / (Path(p.name).stem + PROJECT_EXTENSION))
+            path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save project", start,
+                                                            f"FEA project (*{PROJECT_EXTENSION})")
+            if not path:
+                return False
+        try:
+            with self._busy("Saving project..."):
+                saved = p.save_project(path)
+        except Exception as exc:
+            self._error("Could not save project", exc)
+            return False
+        self.refresh()
+        self.statusBar().showMessage(f"Saved {saved}", 8000)
+        return True
+
     def open_file(self, path: str | None = None) -> None:
+        if not self._maybe_save():
+            return
         if not path:
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open model", "", OPEN_FILE_FILTER)
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open model or project", "", OPEN_FILE_FILTER)
             if not path:
                 return
         p = Path(path)
@@ -428,6 +610,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.refresh(redraw=True)
             return
         self._after_model_loaded()
+        if p.suffix.lower() == PROJECT_EXTENSION:
+            self._sync_unit_actions()
+            note = f"  ({self.project.geometry_note})" if self.project.geometry_note else ""
+            self.statusBar().showMessage(f"Opened project {p.name}. Mesh and solve to see results.{note}", 12000)
 
     def _open_sldprt(self, p: Path) -> None:
         from ..cad_import import solidworks_available
@@ -468,6 +654,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._thread.start()
 
     def new_shape(self) -> None:
+        if not self._maybe_save():
+            return
         dlg = NewShapeDialog(self)
         if not dlg.exec():
             return
@@ -571,6 +759,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 QtWidgets.QApplication.restoreOverrideCursor()
         self.viewer.set_selection(self.viewer.mode, [])
         self.refresh(redraw=split)
+        if isinstance(new, MeshControl):
+            self.refresh()              # the mesh is out of date now
         text = new.describe(self.project.ndim) if isinstance(new, Fixture) else new.describe()
         note = f"  ({self.project.geometry_note})" if split and self.project.geometry_note else ""
         self.statusBar().showMessage(f"{'Updated' if old else 'Added'} {new.name}: {text}{note}", 10000)
@@ -600,10 +790,60 @@ class MainWindow(QtWidgets.QMainWindow):
         self._show_item_dialog(LoadDialog(self.project, load if isinstance(load, Load) else None,
                                           selection=self.viewer.selection, parent=self))
 
+    def add_mesh_control(self, control: MeshControl | None = None) -> None:
+        if not self._require_model():
+            return
+        if self.project.is_mesh_only:
+            QtWidgets.QMessageBox.information(self, "Mesh control", "This model was opened from a .msh file, "
+                                              "so there is no geometry to re-mesh.")
+            return
+        self.show_model_view()
+        self._show_item_dialog(MeshControlDialog(self.project, control if isinstance(control, MeshControl) else None,
+                                                 selection=self.viewer.selection, parent=self))
+
+    # ------------------------------------------------------------------ undo / redo, units
+    def undo(self) -> None:
+        self._undo_redo(self.project.undo, "Undid", self.project.can_undo)
+
+    def redo(self) -> None:
+        self._undo_redo(self.project.redo, "Redid", self.project.can_redo)
+
+    def _undo_redo(self, step, verb: str, possible: bool) -> None:
+        if not possible:
+            return
+        self._close_item_dialog()        # the item being edited may change or disappear
+        splits = list(self.project.split_lines)
+        try:
+            with self._busy(f"{verb[:-1]}ing..."):
+                text = step()
+        except Exception as exc:
+            self._error(verb[:-1], exc)
+            self.refresh(redraw=True)
+            return
+        self.viewer.highlight(None)
+        self.viewer.set_selection(self.viewer.mode, [])
+        self.refresh(redraw=self.project.split_lines != splits)
+        self.statusBar().showMessage(f"{verb} {text}", 6000)
+
+    def set_units(self, key: str) -> None:
+        """Show and type values in SI (mm, N, MPa) or US (in, lbf, psi) units."""
+        units.set_system(key)
+        self._sync_unit_actions()
+        self._close_item_dialog()        # its numbers are in the old units
+        self.refresh()
+        self._section_changed()          # (its label shows a length)
+        self._fill_probes()
+        self.statusBar().showMessage(f"Units: {units.SYSTEMS[key]}", 6000)
+
+    def _sync_unit_actions(self) -> None:
+        for key, a in self.unit_actions.items():
+            a.setChecked(key == units.system())
+
     def remove_item(self, item) -> None:
         if QtWidgets.QMessageBox.question(self, "Delete", f"Delete {item.name}?") != QtWidgets.QMessageBox.Yes:
             return
         split = isinstance(item, SplitLine)
+        self._close_item_dialog()
         try:
             self.project.remove_item(item)
         except Exception as exc:
@@ -717,8 +957,8 @@ class MainWindow(QtWidgets.QMainWindow):
         fos, _ = result.peak("Factor of safety")
         vm, _ = result.peak("von Mises stress")
         d, _ = result.peak("Displacement magnitude")
-        self.statusBar().showMessage(f"Solved: max displacement {d:.4g} mm, max von Mises {vm:.4g} MPa, "
-                                     f"min factor of safety {fos:.3g}", 15000)
+        self.statusBar().showMessage(f"Solved: max displacement {units.fmt(d, 'length')}, max von Mises "
+                                     f"{units.fmt(vm, 'stress')}, min factor of safety {fos:.3g}", 15000)
 
     def convergence(self) -> None:
         if not self._require_model():
@@ -754,7 +994,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 f", change {100 * step.change_displacement:.2f} % (displacement)"
             progress.setValue(step.iteration)
             progress.setLabelText(f"Mesh {step.iteration}: {step.n_elements:,} elements, max displacement "
-                                  f"{step.max_displacement:.5g} mm, max von Mises {step.max_von_mises:.4g} MPa"
+                                  f"{units.fmt(step.max_displacement, 'length', 5)}, max von Mises "
+                                  f"{units.fmt(step.max_von_mises, 'stress')}"
                                   f"{change}\nRefining and solving the next mesh...")
             QtWidgets.QApplication.processEvents()
             return not progress.wasCanceled()
@@ -802,7 +1043,140 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scale_spin.setEnabled(self.deformed.isChecked())
         self.viewer.show_result(r, self.field_combo.currentText(), deformed=self.deformed.isChecked(),
                                 scale=self._scale, edges=self.edges_box.isChecked(),
-                                colors=self.colors_combo.currentData(), minmax=self.minmax_box.isChecked())
+                                colors=self.colors_combo.currentData(), minmax=self.minmax_box.isChecked(),
+                                section=self.section())
+        self._fill_probes()
+
+    def section(self) -> tuple[int, float, bool] | None:
+        """(axis, position mm, flip) of the section cut, or None (off / 2D)."""
+        r = self.project.result
+        if not self.section_box.isChecked() or r is None or r.mesh.dim != 3:
+            return None
+        axis = self.section_axis.currentIndex()
+        lo, hi = r.mesh.bounding_box
+        pos = float(lo[axis] + (hi[axis] - lo[axis]) * self.section_slider.value() / self.section_slider.maximum())
+        return axis, pos, self.section_flip.isChecked()
+
+    def _section_changed(self) -> None:
+        for w in self.section_widgets:
+            w.setEnabled(self.section_box.isEnabled() and self.section_box.isChecked())
+        sec = self.section()
+        self.section_label.setText(f"{'XYZ'[sec[0]]} = {units.fmt(sec[1], 'length', 4)}" if sec else "")
+        if self.showing_results:
+            self._section_timer.start()      # redraw once the slider rests
+
+    # ------------------------------------------------------------------ probes
+    def _probe_toggled(self, on: bool) -> None:
+        if on and not self.showing_results:
+            if not self.project.result_is_current:
+                self.probe_btn.setChecked(False)
+                return
+            self.showing_results = True
+            self.refresh()
+        self.viewer.probe_mode = bool(on)
+        if on:
+            self.statusBar().showMessage("Click the part to read the result there (nearest node).", 8000)
+
+    def _clear_probes(self) -> None:
+        self.viewer.clear_probes()
+        self._fill_probes()
+
+    def _probe_text(self, k: int, node: int) -> str:
+        r = self.project.result
+        field = self.field_combo.currentText()
+        q = units.field_quantity(field)
+        u = f" {units.unit(q)}" if units.unit(q) else ""
+        xyz = ", ".join(f"{units.to_display(c, 'length'):.4g}" for c in r.mesh.nodes[node, : r.ndim])
+        parts = [f"{field} {units.to_display(float(r.field(field)[node]), q):.4g}{u}"]
+        for other in ("von Mises stress", "Displacement magnitude", "Factor of safety"):
+            if other != field:
+                q2 = units.field_quantity(other)
+                u2 = f" {units.unit(q2)}" if units.unit(q2) else ""
+                short = {"von Mises stress": "von Mises", "Displacement magnitude": "|u|",
+                         "Factor of safety": "FoS"}[other]
+                parts.append(f"{short} {units.to_display(float(r.field(other)[node]), q2):.4g}{u2}")
+        return f"P{k + 1} ({xyz} {units.unit('length')}): " + ", ".join(parts)
+
+    def _fill_probes(self) -> None:
+        self.probe_list.clear()
+        r = self.project.result
+        if r is None or not self.project.result_is_current:
+            self.probe_list.setVisible(False)
+            return
+        for k, node in enumerate(self.viewer.probes):
+            if node < r.mesh.n_nodes:
+                self.probe_list.addItem(self._probe_text(k, node))
+        self.probe_list.setVisible(self.probe_list.count() > 0)
+
+    def _on_probe(self, node: int) -> None:
+        self._fill_probes()
+        k = self.viewer.probes.index(node)
+        self.probe_list.scrollToBottom()
+        self.statusBar().showMessage(self._probe_text(k, node), 15000)
+
+    # ------------------------------------------------------------------ export
+    def save_picture(self) -> None:
+        if not self._require_model():
+            return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save picture", str(Path.home() / "fea_view.png"),
+                                                        "PNG picture (*.png);;JPEG picture (*.jpg)")
+        if not path:
+            return
+        try:
+            self.viewer.screenshot(path)
+        except Exception as exc:
+            self._error("Save picture", exc)
+            return
+        self.statusBar().showMessage(f"Saved {path}", 8000)
+
+    def save_report(self, path: str | None = None) -> str | None:
+        """Save the analysis report as PDF or HTML (asks for the file if ``path`` is None)."""
+        p = self.project
+        if not p.result_is_current:
+            QtWidgets.QMessageBox.information(self, "Report", "Solve the model first.")
+            return None
+        if not path:
+            stem = Path(p.project_path.name if p.project_path else p.name).stem
+            path, _ = QtWidgets.QFileDialog.getSaveFileName(
+                self, "Save report", str(Path.home() / f"{stem} report.pdf"), "PDF (*.pdf);;Web page (*.html)")
+            if not path:
+                return None
+        from . import report
+
+        if not self.showing_results:
+            self.showing_results = True
+            self.refresh()
+        try:
+            with self._busy("Writing report..."), tempfile.TemporaryDirectory(prefix="megn453-report-") as tmp:
+                picture = Path(tmp) / "view.png"
+                self.viewer.screenshot(picture)
+                caption = f"{self.field_combo.currentText()}" + \
+                    (f", deformed x{self._scale:.3g}" if self.deformed.isChecked() else "")
+                if Path(path).suffix.lower() == ".html":
+                    page = report.build_html(p, image=report.image_data_uri(picture), image_caption=caption)
+                    Path(path).write_text(page, encoding="utf-8")
+                else:
+                    if Path(path).suffix.lower() != ".pdf":
+                        path = str(path) + ".pdf"
+                    self._write_pdf(report.build_html(p, image="view.png", image_caption=caption), picture, path)
+        except Exception as exc:
+            self._error("Save report", exc)
+            return None
+        self.statusBar().showMessage(f"Saved report {path}", 8000)
+        return str(path)
+
+    @staticmethod
+    def _write_pdf(page: str, picture: Path, path: str) -> None:
+        doc = QtGui.QTextDocument()
+        doc.addResource(QtGui.QTextDocument.ImageResource, QtCore.QUrl("view.png"), QtGui.QImage(str(picture)))
+        doc.setHtml(page)
+        writer = QtGui.QPdfWriter(str(path))
+        size = QtGui.QPageSize.Letter if units.is_us() else QtGui.QPageSize.A4
+        writer.setPageSize(QtGui.QPageSize(size))
+        writer.setPageMargins(QtCore.QMarginsF(15, 15, 15, 15), QtGui.QPageLayout.Millimeter)
+        writer.setResolution(96)
+        writer.setTitle("FEA report")
+        doc.print_(writer)
 
     def _scale_changed(self, value: float) -> None:
         self._scale = value
@@ -848,7 +1222,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _tree_current(self, current, _previous) -> None:
         data = self._tree_item(current)
-        if data and data[0] in ("fixture", "load"):
+        if data and data[0] in ("fixture", "load", "control"):
             self.viewer.highlight(data[1].dim, data[1].tags)
         elif data and data[0] == "split":
             self.viewer.highlight(data[1].dim, self.project.split_entities(data[1]))
@@ -866,6 +1240,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.add_fixture(obj)
         elif kind == "load":
             self.add_load(obj)
+        elif kind == "control":
+            self.add_mesh_control(obj)
         elif kind == "material":
             self.material_library()
         elif kind == "mesh":
@@ -887,7 +1263,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _tree_menu(self, pos) -> None:
         data = self._tree_item(self.tree.itemAt(pos))
         menu = QtWidgets.QMenu(self)
-        if data and data[0] in ("fixture", "load", "split"):
+        if data and data[0] in _EDITABLE:
             menu.addAction("Edit...", lambda: self._tree_double_click(self.tree.itemAt(pos), 0))
             menu.addAction("Delete", lambda: self.remove_item(data[1]))
         else:
@@ -896,13 +1272,14 @@ class MainWindow(QtWidgets.QMainWindow):
             menu.addAction(self.act_load)
             menu.addAction(self.act_mat)
             menu.addAction(self.act_mesh)
+            menu.addAction(self.act_control)
             menu.addAction(self.act_solve)
         menu.exec(self.tree.viewport().mapToGlobal(pos))
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self.tree and event.type() == QtCore.QEvent.KeyPress and event.key() == QtCore.Qt.Key_Delete:
             data = self._tree_item(self.tree.currentItem())
-            if data and data[0] in ("fixture", "load", "split"):
+            if data and data[0] in _EDITABLE:
                 self.remove_item(data[1])
                 return True
         return super().eventFilter(obj, event)
@@ -917,6 +1294,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------------ close
     def closeEvent(self, event) -> None:
+        if not self._maybe_save():
+            event.ignore()
+            return
         self._close_item_dialog()
         if self._thread is not None:
             self._thread.quit()

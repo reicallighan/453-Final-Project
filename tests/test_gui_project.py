@@ -551,7 +551,7 @@ def test_split_line_plane_keeps_loads_on_both_halves(project):
     top = [e.tag for e in top_faces(project)]
     project.add_load("pressure", 2, top, 1.0)
     s = project.add_split_line("plane", 2, top, (50, 0, 0), (1, 0, 0))
-    assert s.describe() == "Plane X = 50 on 1 face"
+    assert s.describe() == "Plane X = 50 mm on 1 face"
     halves = top_faces(project)
     assert len(project.entities(3)) == 1                          # still one solid
     assert sorted(round(e.measure) for e in halves) == [2000, 2000]
@@ -645,3 +645,221 @@ def test_split_lines_need_cad_geometry(project, tmp_path):
     assert "STL" in project.split_unavailable_reason()
     with pytest.raises(ValueError, match="STL"):
         project.add_split_line("plane", 2, [project.entities(2)[0].tag], (5, 0, 0), (1, 0, 0))
+
+
+# ---------------------------------------------------------------------------- mesh controls
+def _edge_lengths_near(mesh, axis, value, tol):
+    """Edge lengths of surface triangles whose centre lies within ``tol`` of the plane."""
+    out = []
+    for b in mesh.blocks_of_dim(2):
+        c = b.corner_connectivity
+        x = mesh.nodes[c]
+        near = np.abs(x.mean(axis=1)[:, axis] - value) < tol
+        e = np.linalg.norm(x[near] - np.roll(x[near], 1, axis=1), axis=2)
+        out.append(e.ravel())
+    return np.concatenate(out)
+
+
+def test_mesh_control_refines_near_a_face(project):
+    project.new_shape("box", length=100, width=40, height=20)
+    project.set_mesh_settings(MeshSettings(size=8.0))
+    coarse = project.generate_mesh()
+    end = faces_at(project, 0, 0.0)
+    mc = project.add_mesh_control(2, end, 2.0)
+    assert mc.name == "Mesh control-1" and mc.describe() == "Element size 2 mm on face " + str(end[0])
+    assert not project.mesh_is_current                        # a new control asks for a new mesh
+    fine = project.generate_mesh()
+    assert fine.n_elements > coarse.n_elements
+    near = _edge_lengths_near(fine, 0, 0.0, 1e-6)             # triangles on the controlled face
+    far = _edge_lengths_near(fine, 0, 100.0, 1e-6)            # and on the opposite end
+    assert np.median(near) < 3.0 and np.median(far) > 5.0
+    # the background fields are gone afterwards: removing the control gives the coarse mesh back
+    project.remove_item(mc)
+    assert project.generate_mesh().n_elements == coarse.n_elements
+
+
+def test_mesh_control_checks_and_edges(project):
+    project.new_shape("plate_with_hole", width=100, height=50, radius=10)
+    hole = edges_at(project, centre=(50, 25))
+    with pytest.raises(ValueError, match="positive"):
+        project.make_mesh_control(1, hole, 0.0)
+    with pytest.raises(ValueError, match="mesh control can be applied"):
+        project.make_mesh_control(2, [1], 1.0)
+    project.set_mesh_settings(MeshSettings(size=5.0))
+    n0 = project.generate_mesh().n_elements
+    project.add_mesh_control(1, hole, 0.8)
+    assert project.generate_mesh().n_elements > 2 * n0
+
+
+def test_mesh_control_follows_split_lines(project):
+    project.new_shape("box", length=100, width=40, height=20)
+    top = [e.tag for e in top_faces(project)]
+    project.add_mesh_control(2, top, 3.0)
+    project.add_split_line("plane", 2, top, (50, 0, 0), (1, 0, 0))
+    assert len(project.mesh_controls[0].tags) == 2            # both halves of the split face
+
+
+# ---------------------------------------------------------------------------- undo / redo
+def test_undo_redo_items_material_and_settings(project):
+    project.new_shape("box", length=100, width=40, height=20)
+    assert not project.can_undo and not project.can_redo
+    f = project.add_fixture(2, faces_at(project, 0, 0.0))
+    project.add_load("force", 2, faces_at(project, 0, 100.0), 500, (0, 0, -1))
+    project.set_material(get_material("A36"))
+    project.set_material(get_material("A36"))                 # no change: no history entry
+    project.set_mesh_settings(MeshSettings(size=6.0))
+    assert project.undo_text() == "mesh settings"
+    assert project.undo() == "mesh settings" and project.mesh_settings.size is None
+    assert project.undo() == "material" and project.material is None
+    assert project.undo() == "add Load-1" and not project.loads
+    assert project.redo_text() == "add Load-1"
+    assert project.redo() == "add Load-1" and project.loads[0].magnitude == 500
+    project.replace_item(f, project.make_fixture(2, f.tags, "x", name=f.name))
+    assert project.undo_text() == "edit Fixture-1"
+    assert not project.can_redo                               # a new change drops the redo list
+    project.undo()
+    assert project.fixtures == [f]
+    while project.can_undo:
+        project.undo()
+    assert not project.fixtures and not project.loads
+    project.add_fixture(2, faces_at(project, 0, 0.0))
+    assert project.fixtures[0].name == "Fixture-1"            # names are given out again
+
+
+def test_undo_across_split_lines_restores_entities(project):
+    project.new_shape("box", length=100, width=40, height=20)
+    project.add_fixture(2, faces_at(project, 0, 0.0))
+    top = [e.tag for e in top_faces(project)]
+    load = project.add_load("pressure", 2, top, 1.0)
+    project.add_split_line("plane", 2, top, (50, 0, 0), (1, 0, 0))
+    halves = project.loads[0].tags
+    assert len(halves) == 2
+    # a load on one half only, then undo it and the split line
+    left = [t for t in halves if project.entities(2) and
+            next(e for e in project.entities(2) if e.tag == t).centroid[0] < 50]
+    project.add_load("force", 2, left, 100, (0, 0, -1))
+    assert project.undo() == "add Load-2"
+    assert project.undo() == "add Split-1"
+    assert len(project.entities(2)) == 6 and not project.split_lines
+    assert project.loads == [load] and len(project.loads[0].tags) == 1
+    assert project.redo() == "add Split-1" and len(project.entities(2)) == 7
+    assert project.redo() == "add Load-2"
+    ld = project.loads[1]
+    centre = next(e for e in project.entities(2) if e.tag == ld.tags[0]).centroid
+    assert len(ld.tags) == 1 and centre[0] < 50 and abs(centre[2] - 20) < 1e-6
+    project.set_material(get_material("A36"))
+    project.generate_mesh()
+    r = project.solve()
+    assert r.reactions.sum(axis=0)[2] == pytest.approx(100 + 100 * 40, rel=1e-8)
+
+
+# ---------------------------------------------------------------------------- project files
+def test_save_and_open_project(project, tmp_path):
+    project.new_shape("box", length=100, width=40, height=20)
+    project.set_material(get_material("A36"))
+    project.add_fixture(2, faces_at(project, 0, 0.0))
+    project.add_fixture(2, faces_at(project, 0, 100.0), components="y")
+    top = [e.tag for e in top_faces(project)]
+    project.add_split_line("circle", 2, top, (50, 20, 20), radius=8)
+    patch = min(project.split_entities(project.split_lines[0]),
+                key=lambda t: next(e.measure for e in project.entities(2) if e.tag == t))
+    project.add_load("pressure", 2, [patch], 2.0)
+    project.add_point_load((100, 20, 10), 50, (0, 1, 0))
+    project.add_mesh_control(2, [patch], 1.5)
+    project.set_mesh_settings(MeshSettings(size=7.0))
+    project.set_gravity(True)
+    assert project.is_modified
+    path = project.save_project(tmp_path / "box")             # extension added
+    assert path.name == "box.feaproj" and not project.is_modified
+    project.generate_mesh()
+    before = project.solve()
+
+    other = Project()
+    try:
+        other.open(path)
+        assert other.project_path == path and not other.is_modified and not other.can_undo
+        assert other.name == project.name and other.material == project.material
+        assert other.mesh_settings == project.mesh_settings and other.gravity_on
+        assert [s.describe() for s in other.split_lines] == [s.describe() for s in project.split_lines]
+        assert [f.describe() for f in other.fixtures] == [f.describe() for f in project.fixtures]
+        assert [ld.describe() for ld in other.loads] == [ld.describe() for ld in project.loads]
+        assert other.mesh_controls == project.mesh_controls
+        other.generate_mesh()
+        after = other.solve()
+        assert np.allclose(after.reactions.sum(axis=0), before.reactions.sum(axis=0), rtol=1e-9, atol=1e-9)
+        assert other.add_fixture(2, faces_at(other, 2, 0.0)).name == "Fixture-3"
+        assert other.is_modified
+    finally:
+        other.close()
+
+
+def test_save_and_open_stl_and_msh_projects(project, tmp_path):
+    import gmsh
+
+    project.new_shape("box", length=50, width=20, height=10)
+    gmsh.option.setNumber("Mesh.SaveAll", 1)
+    project.generate_mesh(MeshSettings(size=5.0, order=1))
+    gmsh.write(str(tmp_path / "box.msh"))
+    gmsh.option.setNumber("Mesh.SaveAll", 0)
+    project.new_shape("box", length=50, width=20, height=10)
+    project.display_data()
+    gmsh.write(str(tmp_path / "box.stl"))
+    for name in ("box.stl", "box.msh"):
+        project.open(tmp_path / name)
+        end = [e.tag for e in project.entities(2) if abs(e.centroid[0]) < 1e-6]
+        project.add_fixture(2, end)
+        path = project.save_project(tmp_path / f"{name}.feaproj")
+        other = Project()
+        try:
+            other.open(path)
+            assert other.is_mesh_only == project.is_mesh_only
+            assert [f.tags for f in other.fixtures] == [f.tags for f in project.fixtures]
+        finally:
+            other.close()
+
+
+def test_open_rejects_other_files(project, tmp_path):
+    bad = tmp_path / "x.feaproj"
+    bad.write_text("not a zip")
+    with pytest.raises(ValueError, match="not a readable FEA project"):
+        project.open(bad)
+    with pytest.raises(ValueError, match="no model"):
+        project.save_project(tmp_path / "empty.feaproj")
+
+
+# ---------------------------------------------------------------------------- units, report
+def test_us_units_in_descriptions(project):
+    from fea.gui import units
+
+    project.new_shape("box", length=254, width=40, height=20)
+    ld = project.add_load("force", 2, faces_at(project, 0, 254.0), 4448.2216152605, (0, 0, -1))
+    try:
+        units.set_system("US")
+        assert ld.describe().startswith("Force 1000 lbf -Z")
+        assert units.fmt(6.894757293168, "stress") == "1000 psi"
+        assert "in²" in project.entities(2)[0].label
+        assert units.from_display(1.0, "length") == pytest.approx(25.4)
+        assert units.to_display(1.0, "moment") == pytest.approx(1 / 112.98482933)
+    finally:
+        units.set_system("SI")
+    assert ld.describe().startswith("Force 4448.22 N -Z")
+    with pytest.raises(ValueError):
+        units.set_system("imperial")
+
+
+def test_report_html(project):
+    from fea.gui.report import build_html
+
+    project.new_shape("box", length=100, width=40, height=20)
+    project.set_material(get_material("A36"))
+    project.add_fixture(2, faces_at(project, 0, 0.0))
+    project.add_load("force", 2, faces_at(project, 0, 100.0), 1000, (0, 0, -1))
+    page = build_html(project)
+    assert "not solved" in page
+    project.generate_mesh(MeshSettings(size=8.0))
+    project.solve()
+    page = build_html(project, image="view.png", image_caption="von Mises")
+    for text in ("Structural Steel ASTM A36", "Fixture-1", "Load-1", "Max von Mises stress", "Fixture-1",
+                 "Total reactions", "Equilibrium is satisfied", "<img", "factor of safety"):
+        assert text in page
+    assert "1000" in page.split("Total reactions")[1].split("</tr>")[0]   # Fz of the reactions

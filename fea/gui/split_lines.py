@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from . import units
+
 KINDS = ("plane", "circle")
 _AXES = {0: "X", 1: "Y", 2: "Z"}
 
@@ -31,7 +33,7 @@ class SplitMissed(ValueError):
 
 
 def _xyz(v) -> str:
-    return ", ".join(f"{float(c):.4g}" for c in v)
+    return ", ".join(f"{float(units.to_display(c, 'length')):.4g}" for c in v)
 
 
 def _unit(v) -> np.ndarray:
@@ -63,15 +65,16 @@ class SplitLine:
         n = np.asarray(self.normal, dtype=float)
         k = int(np.argmax(np.abs(n)))
         if abs(abs(n[k]) - 1.0) < 1e-9:
-            return f"{_AXES[k]} = {self.point[k]:.4g}"
-        return f"through ({_xyz(self.point)}), normal ({_xyz(n)})"
+            return f"{_AXES[k]} = {units.to_display(self.point[k], 'length'):.4g} {units.unit('length')}"
+        normal = ", ".join(f"{float(c):.4g}" for c in n)
+        return f"through ({_xyz(self.point)}), normal ({normal})"
 
     def describe(self) -> str:
         n = len(self.anchors)
         what = ("face" if self.dim == 2 else "edge") + ("s" if n != 1 else "")
         if self.kind == "plane":
             return f"Plane {self.plane_text()} on {n} {what}"
-        return f"Circle r = {self.radius:g} mm at ({_xyz(self.point)}) on {n} {what}"
+        return f"Circle r = {units.fmt(self.radius, 'length', 5)} at ({_xyz(self.point)}) on {n} {what}"
 
 
 # --------------------------------------------------------------------------- imprinting

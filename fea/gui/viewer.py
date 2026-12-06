@@ -12,6 +12,7 @@ from pyvistaqt import QtInteractor  # noqa: E402
 from PySide6 import QtCore, QtWidgets
 from vtkmodules.vtkRenderingCore import vtkCellPicker  # noqa: E402
 
+from . import units
 from .project import DisplayData, Fixture, Load, Project
 
 # categorical colours (fixed order, from the project's chart palette)
@@ -20,6 +21,7 @@ COLOR_LOAD = "#ec4647"        # red
 COLOR_SELECT = "#f2a600"      # yellow
 COLOR_HIGHLIGHT = "#00b894"   # aqua: item chosen in the sidebar
 COLOR_SPLIT = "#8a5cf6"       # violet: split lines (toolbar / sidebar icon)
+COLOR_CONTROL = "#008a17"     # green: mesh controls (as the Mesh button)
 COLOR_SURFACE = "#d6dae0"
 COLOR_EDGE = "#3c4048"
 COLOR_MESH_EDGE = "#6b7078"
@@ -85,6 +87,31 @@ def _surface_cells(block) -> np.ndarray:
     return np.concatenate([p.ravel() for p in parts]).astype(np.int64)
 
 
+# Gmsh -> VTK corner-node order of 3D elements (Gmsh prisms list their base the other way round)
+_VTK_CELLS = {"tetrahedron": (int(pv.CellType.TETRA), None),
+              "hexahedron": (int(pv.CellType.HEXAHEDRON), None),
+              "prism": (int(pv.CellType.WEDGE), [0, 2, 1, 3, 5, 4]),
+              "pyramid": (int(pv.CellType.PYRAMID), None)}
+
+
+def volume_grid(mesh, points: np.ndarray) -> pv.UnstructuredGrid:
+    """Linear (corner-node) VTK grid of a 3D mesh's solid elements, on ``points``."""
+    cells, types = [], []
+    for b in mesh.domain_blocks():
+        vtk_type, order = _VTK_CELLS.get(b.etype.family, (None, None))
+        if vtk_type is None:
+            continue
+        c = b.corner_connectivity
+        if order is not None:
+            c = c[:, order]
+        cells.append(np.hstack([np.full((len(c), 1), c.shape[1]), c]).ravel())
+        types.append(np.full(len(c), vtk_type, dtype=np.uint8))
+    if not cells:
+        raise ValueError("the mesh has no solid elements to cut")
+    return pv.UnstructuredGrid(np.concatenate(cells).astype(np.int64), np.concatenate(types),
+                               np.asarray(points, dtype=float))
+
+
 def _spread(points: np.ndarray, k: int) -> np.ndarray:
     """Indices of ``k`` points spread evenly over the set (farthest-point sampling)."""
     chosen = [0]
@@ -117,6 +144,7 @@ class ModelViewer(QtWidgets.QWidget):
 
     selectionChanged = QtCore.Signal(int, list)   # dim, tags
     locationPicked = QtCore.Signal(float, float, float)   # a clicked point on the model (pick mode)
+    probed = QtCore.Signal(int)                    # result node clicked in probe mode
 
     def __init__(self, parent=None, *, off_screen: bool = False) -> None:
         super().__init__(parent)
@@ -134,6 +162,13 @@ class ModelViewer(QtWidgets.QWidget):
         self.data: DisplayData | None = None
         self.mode = 2
         self.location_mode = False          # True: a click reports the 3D point under the cursor
+        self.probe_mode = False             # True (results): a click reads the result at that spot
+        self.probes: list[int] = []         # probed result nodes (kept while the field changes)
+        self._probe_tree = None
+        self._probe_nodes = np.zeros(0, dtype=np.int64)
+        self._result_points = None
+        self._result_values = None
+        self._result_unit = ""
         self._minmax_actors: list = []
         self.selection: tuple[int, list[int]] = (2, [])
         self._actors: dict[int, object] = {}
@@ -165,6 +200,7 @@ class ModelViewer(QtWidgets.QWidget):
         """(Re)draw the geometry or mesh of ``project``."""
         self.project = project
         self.plotter.clear_actors()
+        self._probe_tree = None                   # (results only)
         self._actors.clear()
         self._datasets.clear()
         self._overlay_actors.clear()
@@ -213,7 +249,8 @@ class ModelViewer(QtWidgets.QWidget):
 
     def _clear_result_decorations(self) -> None:
         # add_point_labels(name="minmax") registers "minmax-labels" and "minmax-points"
-        for name in ("deform", "hint", "minmax-labels", "minmax-points", "minmax_text", "pick_marker"):
+        for name in ("deform", "hint", "minmax-labels", "minmax-points", "minmax_text", "pick_marker",
+                     "probes-labels", "probes-points", "section_text"):
             self.plotter.remove_actor(name)
         for actor in self._minmax_actors:
             self.plotter.remove_actor(actor)
@@ -276,6 +313,11 @@ class ModelViewer(QtWidgets.QWidget):
         x0, y0 = self._press
         self._press = None
         if abs(x - x0) + abs(y - y0) > 4:      # it was a drag (rotate), not a click
+            return
+        if self.probe_mode and self._probe_tree is not None:
+            node = self.probe_at(x, y)
+            if node is not None:
+                self.add_probe(node)
             return
         if self.location_mode:
             point = self.pick_point(x, y)
@@ -486,12 +528,17 @@ class ModelViewer(QtWidgets.QWidget):
     # ------------------------------------------------------------------ results
     def show_result(self, result, field: str, *, deformed: bool = True, scale: float | None = None,
                     edges: bool = True, reset_camera: bool = False, colors: str = "solidworks",
-                    minmax: bool = True) -> float:
+                    minmax: bool = True, section: tuple[int, float, bool] | None = None) -> float:
         """Colour the mesh by a result field (optionally on the deformed shape).
 
+        ``section = (axis, position, flip)`` (3D): cut the part with the plane
+        x/y/z (axis 0/1/2) = position (mm) and show the stresses inside; the part on the +axis
+        side is removed (``flip``: the -axis side). Values are shown in the current display units.
         Returns the deformation scale factor used.
         """
         mesh = result.mesh
+        if getattr(self, "_shown_result", None) is not result:
+            self.probes = []                     # probes belong to one solution
         self._shown_result = result
         self.plotter.clear_actors()
         self.plotter.remove_legend()
@@ -499,6 +546,7 @@ class ModelViewer(QtWidgets.QWidget):
         self._actors.clear()
         self._datasets.clear()
         self._overlay_actors, self._select_actors, self._highlight_actors = [], [], []
+        self._probe_tree = None
         blocks = mesh.domain_blocks() if mesh.dim == 2 else mesh.blocks_of_dim(2)
         if not blocks:     # 3D mesh without stored surface elements: nothing to draw
             return 1.0
@@ -508,14 +556,39 @@ class ModelViewer(QtWidgets.QWidget):
         umax = float(np.linalg.norm(U, axis=1).max())
         if scale is None:
             scale = auto_scale(umax, self.project.size if self.project else 1.0)
-        pts = mesh.nodes + (scale * U if deformed else 0.0)
-        surf = pv.PolyData(pts, faces=cells)
-        values = np.asarray(result.field(field), dtype=float)
-        unit = result.field_unit(field)
+        shift = scale * U if deformed else np.zeros_like(U)
+        pts = mesh.nodes + shift
+        quantity = units.field_quantity(field)
+        values = units.to_display(np.asarray(result.field(field), dtype=float), quantity)
+        unit = units.unit(quantity)
+        self._result_points, self._result_values, self._result_unit = pts, values, unit
+        self._result_field = field
         cmap, clim = result_style(field, values, colors)
-        surf.point_data["value"] = values
         title = f"{field}" + (f" ({unit})" if unit else "")
-        self.plotter.add_mesh(surf, scalars="value", cmap=cmap, clim=clim, show_edges=edges,
+        shown = pv.PolyData(pts, faces=cells)
+        probe_nodes = None
+        if section is not None and mesh.dim == 3:
+            axis, position, flip = int(section[0]), float(section[1]), bool(section[2])
+            grid = volume_grid(mesh, mesh.nodes)            # cut the undeformed part, then deform
+            grid.point_data["shift"] = shift
+            grid.point_data["value"] = values
+            normal = np.zeros(3)
+            normal[axis] = -1.0 if flip else 1.0
+            origin = np.zeros(3)
+            origin[axis] = position
+            cut = grid.clip(normal=normal, origin=origin, invert=True)
+            if cut.n_cells:
+                cut.points = cut.points + cut.point_data["shift"]
+                shown = cut
+                corners = np.unique(np.concatenate([b.corner_connectivity.ravel() for b in mesh.domain_blocks()]))
+                side = (mesh.nodes[corners, axis] - position) * normal[axis]
+                probe_nodes = corners[side <= 1e-9 * (self.project.size if self.project else 1.0)]
+            self.plotter.add_text(f"Section {'XYZ'[axis]} = {units.fmt(position, 'length', 5)}"
+                                  + ("  (viewing the + side)" if flip else ""),
+                                  position="lower_left", font_size=9, color="#30343b", name="section_text")
+        else:
+            shown.point_data["value"] = values
+        self.plotter.add_mesh(shown, scalars="value", cmap=cmap, clim=clim, show_edges=edges,
                               edge_color="#5a5f66", line_width=0.4, name="result",
                               nan_color="#bbbbbb", interpolate_before_map=True,
                               # flat 2D: no shading, so colours match the scale bar exactly
@@ -530,25 +603,23 @@ class ModelViewer(QtWidgets.QWidget):
                 non_manifold_edges=False, feature_angle=30)
             self.plotter.add_mesh(outline, color="#9aa0a8", line_width=1.0, name="undeformed",
                                   reset_camera=False)
+        surface_nodes = np.unique(np.concatenate([b.connectivity.ravel() for b in blocks]))
+        if probe_nodes is None:
+            probe_nodes = surface_nodes
+        self._set_probe_nodes(probe_nodes)
         if minmax:
-            self._show_minmax(pts, cells, values, field, unit)
+            self._show_minmax(pts, surface_nodes, values, field, unit)
+        self._draw_probes()
         label = (f"Deformation x{scale:.3g}" if deformed else "Undeformed shape") + \
-                f"   |   max |u| = {umax:.4g} mm"
+                f"   |   max |u| = {units.fmt(umax, 'length')}"
         self.plotter.add_text(label, position="lower_right", font_size=9, color="#30343b", name="deform")
         if reset_camera:
             self.reset_view()
         self.plotter.render()
         return scale
 
-    def _show_minmax(self, pts, cells, values, field: str, unit: str) -> None:
+    def _show_minmax(self, pts, used, values, field: str, unit: str) -> None:
         """Mark where the shown field is largest and smallest (on the visible surface)."""
-        # node indices used by the drawn surface cells (cell array: [n, i0, i1, ..., n, ...])
-        used, i = [], 0
-        while i < len(cells):
-            n = int(cells[i])
-            used.extend(cells[i + 1:i + 1 + n])
-            i += n + 1
-        used = np.unique(np.asarray(used, dtype=np.int64))
         v = values[used]
         ok = np.isfinite(v)
         if not ok.any():
@@ -561,21 +632,81 @@ class ModelViewer(QtWidgets.QWidget):
             np.array([pts[vmax], pts[vmin]]), ["Max", "Min"], point_size=14, point_color="#111111",
             render_points_as_spheres=True, text_color="#111111", font_size=12, shape="rounded_rect",
             shape_color="white", shape_opacity=0.9, always_visible=True, name="minmax", reset_camera=False)
-        lo_xyz = ", ".join(f"{c:.4g}" for c in self.project_coords(vmin))
-        hi_xyz = ", ".join(f"{c:.4g}" for c in self.project_coords(vmax))
-        text = f"Max  {values[vmax]:.4g}{u}  at ({hi_xyz})\nMin  {values[vmin]:.4g}{u}  at ({lo_xyz})"
+        text = (f"Max  {values[vmax]:.4g}{u}  at ({self._xyz_text(vmax)})\n"
+                f"Min  {values[vmin]:.4g}{u}  at ({self._xyz_text(vmin)})")
         self.plotter.add_text(text, position="upper_left", font_size=10, color="#30343b", name="minmax_text")
         self._minmax_actors = [actor]
 
     def project_coords(self, node: int):
-        """Undeformed coordinates of a result node (for the min / max text)."""
+        """Undeformed coordinates of a result node, mm (for the min / max text)."""
         r = getattr(self, "_shown_result", None)
         if r is None:
             return ()
         return r.mesh.nodes[node, : r.ndim]
 
-    def screenshot(self, path: str) -> None:
-        self.plotter.screenshot(path)
+    def _xyz_text(self, node: int) -> str:
+        return ", ".join(f"{units.to_display(c, 'length'):.4g}" for c in self.project_coords(node))
+
+    # ------------------------------------------------------------------ probes
+    def _set_probe_nodes(self, nodes) -> None:
+        from scipy.spatial import cKDTree
+
+        self._probe_nodes = np.asarray(nodes, dtype=np.int64)
+        self._probe_tree = cKDTree(self._result_points[self._probe_nodes]) if len(self._probe_nodes) else None
+
+    def probe_at(self, x: int, y: int) -> int | None:
+        """Result node nearest to the spot under display position (x, y), or None."""
+        actor = self.plotter.actors.get("result")
+        if actor is None or self._probe_tree is None:
+            return None
+        picker = vtkCellPicker()
+        picker.SetTolerance(0.002)
+        picker.InitializePickList()
+        picker.AddPickList(actor)
+        picker.PickFromListOn()
+        if not picker.Pick(x, y, 0, self.plotter.renderer) or picker.GetCellId() < 0:
+            return None
+        return self.nearest_node(picker.GetPickPosition())
+
+    def nearest_node(self, point) -> int | None:
+        """Shown result node nearest to a point of the (deformed) view."""
+        if self._probe_tree is None:
+            return None
+        _, i = self._probe_tree.query(np.asarray(point, dtype=float))
+        return int(self._probe_nodes[i])
+
+    def probe_value(self, node: int) -> float:
+        """Value of the shown field at a node, in display units."""
+        return float(self._result_values[node])
+
+    def add_probe(self, node: int) -> None:
+        if node not in self.probes:
+            self.probes.append(int(node))
+        self._draw_probes()
+        self.plotter.render()
+        self.probed.emit(int(node))
+
+    def clear_probes(self) -> None:
+        self.probes = []
+        self._draw_probes()
+        self.plotter.render()
+
+    def _draw_probes(self) -> None:
+        for name in ("probes-labels", "probes-points"):
+            self.plotter.remove_actor(name)
+        if not self.probes or self._result_points is None:
+            return
+        u = f" {self._result_unit}" if self._result_unit else ""
+        labels = [f"P{k + 1}: {self._result_values[n]:.4g}{u}" for k, n in enumerate(self.probes)]
+        self.plotter.add_point_labels(
+            self._result_points[self.probes], labels, point_size=12, point_color=COLOR_SELECT,
+            render_points_as_spheres=True, text_color="#111111", font_size=11, shape="rounded_rect",
+            shape_color="#fff6dc", shape_opacity=0.95, always_visible=True, name="probes", reset_camera=False)
+
+    def screenshot(self, path: str, scale: int = 1) -> None:
+        """Save the view as an image (PNG / JPG); ``scale`` 2 doubles the resolution."""
+        self.plotter.render()
+        self.plotter.screenshot(str(path), scale=max(1, int(scale)))
 
     def close(self) -> None:  # noqa: D401
         self.plotter.close()

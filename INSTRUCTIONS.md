@@ -40,8 +40,8 @@ Double-click **`FEA App.bat`** in the project folder.
   app opens. If Windows *Smart App Control* is on, the very first start can take an extra
   minute while Windows checks the new files.
 - **After that:** the app opens directly.
-- **Shortcut:** drag a model file (`.step`, `.sldprt`, `.stl`...) onto `FEA App.bat` to open it
-  straight away.
+- **Shortcut:** drag a model file (`.step`, `.sldprt`, `.stl`...) or a saved project
+  (`.feaproj`) onto `FEA App.bat` to open it straight away.
 - **Desktop shortcut:** right-click `FEA App.bat` → *Show more options → Send to → Desktop*.
 
 ## 3. Run an analysis, step by step
@@ -52,9 +52,15 @@ The **toolbar** runs left to right in the order you use it. The **sidebar** list
 in the model; double-click an item to edit it, or press **Delete** to remove it. The **Checks**
 box shows what is still missing (yellow ⚠) before you can solve.
 
+- **Undo / Redo** (the ‹ › arrows, **Ctrl+Z** / **Ctrl+Y**) take back any change to split
+  lines, fixtures, loads, mesh controls, material and settings. Hover over the arrow to see what
+  it will undo. Meshing and solving are not undone; mesh and solve again afterwards.
+- **Save** (**Ctrl+S**) keeps the whole set-up in one `.feaproj` file (see §3.11).
+
 ### 3.1 Get a model
 
 - **Open...** accepts:
+  - **FEA project** (`.feaproj`): a model you saved earlier, with everything you set up.
   - **STEP / IGES** (`.step`, `.stp`, `.iges`): the best choice for CAD parts.
   - **SolidWorks part** (`.sldprt`): works only on a PC with SolidWorks installed. The app asks
     SolidWorks to convert the part in the background (10–60 s), and your file is not changed.
@@ -166,6 +172,13 @@ half the part's thinnest section.
 - **Avoid "Linear" elements.** They are far too stiff in bending: deflections can come out 3–5×
   too small. The app warns you if you use them.
 
+**Mesh control (finer elements in one place).** *Model → Mesh control...* (Ctrl+Shift+G): pick
+points, edges or faces and an element size. The elements there get that size and grow
+smoothly to the normal size further away, like a SolidWorks mesh control. Use it at holes,
+fillets and wherever the stress changes quickly, instead of making the whole mesh fine. Mesh
+controls are listed under **Mesh** in the sidebar (double-click to edit, Delete to remove);
+mesh again after changing them.
+
 ### 3.8 Solve
 
 Click **Solve** (F5). In the dialog you can turn on **gravity** (self-weight). The part
@@ -187,6 +200,17 @@ needs a material, at least one fixture, and at least one load (or gravity).
   - **Deformed shape** draws the part bent, magnified by the "x" factor (exaggerated so you can
     see it). The thin outline is the undeformed part.
   - **Graph...** plots a result along the part (see below).
+  - **Section** (3D) cuts the part with a plane to show the result *inside*. Choose X, Y or Z,
+    drag the slider to move the cut, and tick **Flip** to keep the other half.
+  - **Probe**: press it, then click the part to read the result there. Each click adds a
+    label (P1, P2, ...) with the value at the nearest node; the list below gives its x, y, z
+    and also von Mises stress, displacement and factor of safety (right-click → *Copy all*).
+    **Clear** removes them. Probes stay when you change **Show**.
+  - **Save: Picture...** saves the view as PNG / JPG; **Report...** saves a report (PDF or
+    web page) with the model, material, supports, loads, mesh, a picture of the view, peak
+    results with their locations, reactions per support and the equilibrium checks. Both
+    are also in the **File** menu.
+  ![Section view with two probes](docs/images/9_section_probe.png)
 - **Sidebar → Results** lists max displacement, max von Mises, min factor of safety,
   reactions and the equilibrium check.
 - **Solver report...** gives the full numbers: peaks, reactions, and all equilibrium and
@@ -212,6 +236,17 @@ Click **Convergence** (F6) and then **Run**. The app re-meshes finer where the e
 highest, solves again, and repeats until the results change by less than 2 %. It then shows
 the table and graphs above, and the model shows the finest mesh's result.
 
+### 3.11 Save and open your work
+
+**File → Save** (Ctrl+S) writes one `.feaproj` file with the part, split lines, fixtures, loads,
+mesh controls, material (also your custom materials), mesh settings, gravity and units. Open it
+again with **Open...**, or drag it onto `FEA App.bat`. The file contains a copy of the part,
+so it still opens if the original STEP / STL file is moved; send it to a teammate as it is.
+
+The mesh and results are **not** saved (they can be large and are quick to make again): after
+opening, click **Mesh** and **Solve**. The title bar shows `*` when there are unsaved changes,
+and the app asks before closing or opening another model.
+
 ## 4. Read the results correctly
 
 - **Trust displacement and stresses *away from* sharp corners, point loads and fixed edges.**
@@ -232,15 +267,21 @@ the table and graphs above, and the model shows the finest mesh's result.
 
 ## 5. Units
 
-| Quantity | Unit |
-|---|---|
-| Length, displacement | mm |
-| Force | N |
-| Stress, pressure, E, G | MPa (= N/mm²) |
-| Density | kg/m³ |
-| Gravity | m/s² |
+**View → Units** switches between SI and US customary units. Every dialog, the sidebar, the
+results, probes, graphs and reports then use the chosen units, and the project file
+remembers them. (The model is always solved in SI; only what you see and type changes.)
 
-STEP, IGES and SolidWorks parts are read in mm automatically. **Keep STL files in mm.**
+| Quantity | SI (default) | US customary |
+|---|---|---|
+| Length, displacement | mm | in |
+| Force | N | lbf |
+| Moment | N·mm | lbf·in |
+| Stress, pressure, E, G | MPa (= N/mm²) | psi |
+| Density | kg/m³ | lb/in³ |
+| Gravity | m/s² | ft/s² |
+
+STEP, IGES and SolidWorks parts are read in mm automatically (shown in inches when you pick
+US units). **STL files have no units: keep them in mm.**
 
 ## 6. Troubleshooting
 
@@ -267,6 +308,8 @@ STEP, IGES and SolidWorks parts are read in mm automatically. **Keep STL files i
 - **One material per model.**
 - **Temperature loads:** the solver includes thermal strain (Hooke's law with ΔT), but the app
   always uses ΔT = 0.
+- **Project files keep the set-up, not the mesh or results:** mesh and solve again after opening.
+- **Undo** covers the model set-up only, not meshing or solving.
 - **A pin / hinge is ideal:** the hole keeps its round shape against a rigid pin and the part
   turns freely. Real pins have clearance and contact; the stress right at the hole edge is an
   estimate.

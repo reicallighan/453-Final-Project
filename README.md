@@ -66,14 +66,16 @@ python -m fea app part.step            &REM open a model directly
 
 | Toolbar | What it does |
 |---|---|
-| **Open...** | STEP / IGES / BREP, SolidWorks `.sldprt`, STL, Gmsh `.geo` or `.msh` |
+| **Open...** | a saved project (`.feaproj`), STEP / IGES / BREP, SolidWorks `.sldprt`, STL, Gmsh `.geo` or `.msh` |
+| **Save** | the whole set-up (part, split lines, fixtures, loads, mesh controls, material, settings, units) in one `.feaproj` file. The mesh and results are not saved |
+| **‹ ›** | **Undo / Redo** (Ctrl+Z / Ctrl+Y) of any change to the set-up, also across split lines |
 | **New shape...** | rectangle or plate with hole (2D, x-y plane), box or cylinder (3D) |
 | **Select: Faces / Edges / Points** | what a click in the 3D view selects. Ctrl+click adds or removes, and clicking empty space clears |
 | **Split line** | divide faces (2D: edges) with a **plane** or a **circle** so a fixture or load can act on part of a face, like a SolidWorks split line. Existing fixtures and loads follow the pieces; deleting or editing a split line rebuilds the geometry from before the first split |
 | **Add fixture** | **Fixed** in all directions or only in chosen X/Y/Z directions; **Roller / slider** (no motion through a face of any orientation, flat or curved, free to slide along it); **Pin / hinge** on a round hole (rotates about the hole's axis, optionally no sliding along it) |
 | **Add load** | **Force** (N with a direction; **Total** = shared by the selection, **Per item** = each selected point/edge/face gets the full force, like SolidWorks), **Pressure** (MPa, normal to the surface, + pushes in), **Traction** (MPa, with a direction) or **Moment** (N·mm about an axis; 2D: ±Z). A force can also act at **any point on the part**: click it in the view (*Pick on model*) or type x, y, z |
 | **Material library** | the built-in materials table (MPa / GPa / psi / ksi), add your own, assign one to the model |
-| **Mesh** | element size (automatic = half the part's typical section thickness, so about 2 elements through thin sections) and **quadratic elements by default**. Linear elements (tri3/quad4/tet4) are far too stiff in bending; the Checks panel and Solve warn about them and about too-coarse meshes |
+| **Mesh** | (*Model → Mesh control...* adds smaller elements on chosen points / edges / faces, growing to the normal size further away.) Element size (automatic = half the part's typical section thickness, so about 2 elements through thin sections) and **quadratic elements by default**. Linear elements (tri3/quad4/tet4) are far too stiff in bending; the Checks panel and Solve warn about them and about too-coarse meshes |
 | **Solve** | static analysis; results view, sidebar summary and solver report |
 | **Convergence** | automatic mesh convergence study (adaptive or uniform refinement) with table and charts |
 
@@ -87,6 +89,11 @@ After solving, the **Results view** panel picks the field and its colours: **Sol
 (blue → green → red, the default) or **Single hue** (colour-blind safe). **Min / max labels**
 mark where the shown field is largest and smallest, with values and coordinates in the corner.
 **Graph...** plots any field along X, Y or Z (e.g. a beam's deflection curve), with CSV export.
+**Section** cuts a 3D part with an X / Y / Z plane to show the results inside; **Probe** reads
+the result where you click (nearest node; also von Mises, displacement and factor of safety);
+**Save: Picture... / Report...** export the view (PNG / JPG) and an analysis report (PDF or
+HTML: model, loads, mesh, peaks with locations, reactions per support, equilibrium checks).
+**View → Units** shows and takes every value in SI (mm, N, MPa) or US (in, lbf, psi).
 
 How it works: fixtures and loads are attached to the geometry's faces, edges and
 points. Split lines (`fea/gui/split_lines.py`) imprint the plane / circle on the selected
@@ -106,7 +113,18 @@ Notes:
 - **STL** files are triangle meshes, not CAD. The app splits them into faces at sharp
   edges (40°) so you can still pick faces, then re-meshes the inside.
 - **Units:** STEP / IGES / SolidWorks parts are read in millimetres. Everything else is
-  taken as millimetres too, with forces in N and pressures in MPa.
+  taken as millimetres too, with forces in N and pressures in MPa. The model and solver always
+  work in mm, N and MPa; `fea/gui/units.py` converts what the GUI shows and reads when US
+  units (in, lbf, psi) are chosen.
+- **Project files** (`fea/gui/project_file.py`): a zip with `project.json` and the part
+  (an OpenCASCADE BREP of the geometry before any split line, or the original STL / `.geo` /
+  `.msh`). Gmsh renumbers faces when it reads a file, so each fixture, load and mesh control
+  also stores a point on each of its entities and is re-attached by position on opening.
+- **Undo / redo** keeps snapshots of the set-up (`Project.undo()` / `redo()`). Split lines
+  change the face numbers, so undoing across one rebuilds that geometry and re-attaches the
+  items by position, like opening a project.
+- **Mesh controls** become Gmsh `Distance` + `Threshold` size fields (combined with `Min`, and
+  with the adaptive size field during a convergence study).
 - 2D models (x-y plane) have a thickness and a plane stress / strain setting: double-click
   the *Thickness* line in the sidebar.
 - The GUI needs `PySide6`, `pyvista`, `pyvistaqt` (and `pywin32` for `.sldprt`), all in

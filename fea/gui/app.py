@@ -92,6 +92,7 @@ def run(path: str | None = None, *, smoke_test: bool = False) -> int:
         window.viewer.show_result(result, "von Mises stress")
         app.processEvents()
         ok = p.mesh is not None and bool(window.viewer.plotter.scalar_bars)
+        window._ask_to_save = False
         window.close()
         print("FEA app smoke test:", "OK" if ok else "FAILED")
         return 0 if ok else 1

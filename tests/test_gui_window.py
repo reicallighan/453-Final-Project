@@ -21,6 +21,7 @@ def app():
 @pytest.fixture
 def window(app):
     w = MainWindow()
+    w._ask_to_save = False                                 # no "save changes?" box in the hidden window
     w.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)   # render without popping up a window
     w.resize(1200, 800)
     w.show()
@@ -352,7 +353,7 @@ def test_split_line_dialog_and_sidebar(window, app, monkeypatch):
     assert [s.value() for s in dlg.point] == [40.0, 20.0, 20.0] and not window.viewer.location_mode
     dlg._submit()
     app.processEvents()
-    assert [s.describe() for s in p.split_lines] == ["Plane X = 40 on 1 face"]
+    assert [s.describe() for s in p.split_lines] == ["Plane X = 40 mm on 1 face"]
     assert len(p.entities(2)) == 7
     tree = [window.tree.topLevelItem(i).text(0) for i in range(window.tree.topLevelItemCount())]
     assert "Split lines (1)" in tree
@@ -454,3 +455,155 @@ def test_view_follows_dialog_entity_kind(window, app):
     app.processEvents()
     assert dlg.picker.dim_combo.currentData() == 2 and window.viewer.mode == 2
     dlg.close()
+
+
+def _solved_box(window, size=8.0):
+    p = window.project
+    p.new_shape("box", length=100, width=40, height=20)
+    window._after_model_loaded()
+    faces = {e.tag: e.centroid for e in p.entities(2)}
+    p.add_fixture(2, [t for t, c in faces.items() if abs(c[0]) < 1e-6])
+    p.add_load("force", 2, [t for t, c in faces.items() if abs(c[0] - 100) < 1e-6], 1000, (0, 0, -1))
+    p.set_material(get_material("A36"))
+    p.generate_mesh(MeshSettings(size=size))
+    window._scale = None
+    p.solve()
+    window.field_combo.blockSignals(True)
+    window.field_combo.clear()
+    window.field_combo.addItems(p.result.available_fields())
+    window.field_combo.setCurrentText("von Mises stress")
+    window.field_combo.blockSignals(False)
+    window.showing_results = True
+    window.refresh()
+    return p
+
+
+def test_probe_click_reads_results(window, app):
+    p = _solved_box(window)
+    window.deformed.setChecked(False)
+    window.viewer.reset_view()
+    app.processEvents()
+    window.probe_btn.setChecked(True)
+    assert window.viewer.probe_mode
+    _mouse_click(window, app, (50.0, 20.0, 20.0))             # middle of the top face
+    assert len(window.viewer.probes) == 1
+    node = window.viewer.probes[0]
+    assert np.linalg.norm(p.result.mesh.nodes[node] - (50, 20, 20)) < 8.0
+    text = window.probe_list.item(0).text()
+    vm = p.result.von_mises[node]
+    assert text.startswith("P1 (") and f"von Mises stress {vm:.4g} MPa" in text and "FoS" in text
+    assert window.viewer.plotter.actors.get("probes-labels") is not None
+    window.field_combo.setCurrentText("Displacement magnitude")      # probes stay, show the new field
+    assert window.probe_list.item(0).text().count("Displacement magnitude") == 1
+    _mouse_click(window, app, (0.0, 0.0, 0.0))                       # empty space: nothing added
+    window._clear_probes()
+    assert not window.viewer.probes and not window.probe_list.isVisible()
+    window.show_model_view()
+    assert not window.probe_btn.isChecked() and not window.viewer.probe_mode
+
+
+def test_section_view_cuts_the_part(window, app):
+    p = _solved_box(window)
+    assert window.section_box.isEnabled() and not window.section_slider.isEnabled()
+    window.section_box.setChecked(True)
+    window.section_axis.setCurrentIndex(0)
+    window.section_slider.setValue(50)                               # x = 25
+    window._section_timer.stop()
+    window._show_results()
+    assert window.section() == (0, pytest.approx(25.0), False)
+    bounds = window.viewer.plotter.actors["result"].GetBounds()
+    assert bounds[1] < 25.0 + 1.0 and bounds[0] < 1.0                # only x <= 25 is left
+    assert "X = 25" in window.section_label.text()
+    window.section_flip.setChecked(True)
+    window._section_timer.stop()
+    window._show_results()
+    bounds = window.viewer.plotter.actors["result"].GetBounds()
+    assert bounds[0] > 25.0 - 1.0 and bounds[1] > 99.0
+    # the interior values are the solution's: the cut face carries stress
+    assert np.nanmax(window.viewer._result_values) == pytest.approx(p.result.von_mises.max())
+    window.section_box.setChecked(False)
+
+
+def test_save_picture_and_report(window, app, monkeypatch, tmp_path):
+    _solved_box(window)
+    picture = tmp_path / "view.png"
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", lambda *a, **k: (str(picture), ""))
+    window.save_picture()
+    assert picture.stat().st_size > 1000
+    html = window.save_report(str(tmp_path / "report.html"))
+    page = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert html and "data:image/png;base64," in page and "Max von Mises stress" in page
+    pdf = window.save_report(str(tmp_path / "report.pdf"))
+    data = (tmp_path / "report.pdf").read_bytes()
+    assert pdf and data.startswith(b"%PDF") and len(data) > 20_000      # with the picture
+
+
+def test_us_units_switch(window, app):
+    from fea.gui import units
+
+    p = _solved_box(window)
+    try:
+        window.set_units("US")
+        assert window.unit_actions["US"].isChecked()
+        texts = []
+        it = QtWidgets.QTreeWidgetItemIterator(window.tree)
+        while it.value():
+            texts.append(it.value().text(0))
+            it += 1
+        assert any("lbf" in t for t in texts) and any("psi" in t for t in texts) and any(" in" in t for t in texts)
+        bar = list(window.viewer.plotter.scalar_bars.keys())[0]
+        assert "psi" in bar
+        vm = p.result.von_mises.max() * 145.0377
+        assert np.nanmax(window.viewer._result_values) == pytest.approx(vm, rel=1e-5)
+        window.add_load()                                             # dialogs type US units
+        dlg = window._open_dialog
+        assert dlg.magnitude.suffix() == " lbf" and dlg.magnitude.value() == pytest.approx(1000.0)
+        assert dlg.magnitude.model_value() == pytest.approx(4448.2216, rel=1e-6)
+        dlg.close()
+    finally:
+        window.set_units("SI")
+    assert units.system() == "SI"
+
+
+def test_undo_redo_actions(window, app):
+    p = window.project
+    p.new_shape("box")
+    window._after_model_loaded()
+    assert not window.act_undo.isEnabled()
+    p.add_fixture(2, [p.entities(2)[0].tag])
+    window.refresh()
+    assert window.act_undo.isEnabled() and window.act_undo.text() == "Undo add Fixture-1"
+    window.act_undo.trigger()
+    assert not p.fixtures and window.act_redo.text() == "Redo add Fixture-1"
+    window.act_redo.trigger()
+    assert len(p.fixtures) == 1 and window.windowTitle().endswith(" *")
+
+
+def test_mesh_control_dialog_and_sidebar(window, app):
+    p = window.project
+    p.new_shape("box", length=100, width=40, height=20)
+    window._after_model_loaded()
+    end = [e.tag for e in p.entities(2) if abs(e.centroid[0]) < 1e-6]
+    window.viewer.set_selection(2, end, emit=True)
+    window.add_mesh_control()
+    dlg = window._open_dialog
+    assert dlg.picker.checked() == (2, end)
+    dlg.size.setValue(2.5)
+    dlg._submit()
+    app.processEvents()
+    assert p.mesh_controls[0].size == 2.5 and p.mesh_controls[0].tags == tuple(end)
+    items = window.tree.findItems("Mesh control-1", QtCore.Qt.MatchStartsWith | QtCore.Qt.MatchRecursive)
+    assert items and items[0].data(0, QtCore.Qt.UserRole + 1)[0] == "control"
+
+
+def test_save_and_open_project_in_window(window, app, monkeypatch, tmp_path):
+    p = _solved_box(window)
+    path = tmp_path / "beam.feaproj"
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", lambda *a, **k: (str(path), ""))
+    assert window.save_project()
+    assert path.is_file() and window.windowTitle() == "MEGN453 FEA - beam.feaproj"
+    p.new_shape("box")
+    window._after_model_loaded()
+    window.open_file(str(path))
+    assert window.project.project_path == path and len(window.project.loads) == 1
+    assert not window.showing_results and "beam.feaproj" in window.windowTitle()
