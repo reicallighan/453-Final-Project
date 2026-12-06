@@ -56,6 +56,7 @@ box shows what is still missing (yellow ⚠) before you can solve.
   lines, fixtures, loads, mesh controls, material and settings. Hover over the arrow to see what
   it will undo. Meshing and solving are not undone; mesh and solve again afterwards.
 - **Save** (**Ctrl+S**) keeps the whole set-up in one `.feaproj` file (see §3.11).
+  **File → Open recent** lists the last 8 files you opened or saved.
 
 ### 3.1 Get a model
 
@@ -65,12 +66,15 @@ box shows what is still missing (yellow ⚠) before you can solve.
   - **SolidWorks part** (`.sldprt`): works only on a PC with SolidWorks installed. The app asks
     SolidWorks to convert the part in the background (10–60 s), and your file is not changed.
     Without SolidWorks: in SolidWorks use *File → Save As → STEP AP214*.
-  - **STL** (`.stl`): works, but STL files have no units (the app assumes mm) and flat sides may
-    be split into several faces. In an STL, holes and fillets are made of flat facets: fine for
+  - **STL** (`.stl`): works, but STL files store no units, so the app asks what unit the part
+    was exported in (mm, cm, m or inches). Each choice shows the size the part would have, so
+    pick the one that looks right. Flat sides may be split into several faces. In an STL, holes and fillets are made of flat facets: fine for
     displacements, but the peak stress at a hole or fillet comes out too high and keeps rising
     as the mesh is refined. **For stresses at holes and fillets, open the `.sldprt` or a STEP
     file instead.**
-  - **Gmsh files** (`.geo`, `.msh`).
+  - **Gmsh files** (`.geo`, `.msh`). A `.msh` file that holds only the solid's elements (no
+    faces or edges) works too: the app finds its outside and splits it into faces at sharp
+    edges, so you can still pick faces for fixtures and loads.
 - **New shape...** makes a rectangle or plate with hole (2D), or a box or cylinder (3D), with
   your dimensions. It's good for quick checks against hand calculations.
 
@@ -123,12 +127,14 @@ Select the face, edge or point, then click **Add fixture** and pick a **Type**:
 | **Fixed in selected directions** | faces, edges or points | Tick X, Y and/or Z; only those directions are held (e.g. fix only Y). |
 | **Roller / slider** | faces (2D: edges) | No motion *through* the face; it can slide along it. Works on faces at any angle and on curved faces, not just faces lined up with X, Y or Z. |
 | **Pin / hinge** | the inside face(s) of a **round hole** (2D: the hole's edge) | The hole cannot move sideways, so the part can only **rotate about the hole's axis**. Tick *Also stop sliding along the hole axis* to stop it sliding along the pin too. |
+| **Enforced displacement** | faces, edges or points | The ticked directions **move by the amount you type** (0 holds them in place); unticked directions are free. Use it to pull, push or bend a part by a known amount. The reaction force at this support (sidebar → Results, report) is the force needed. |
 
 > ⚠ A pin alone lets the part spin around it. Add a second support (e.g. a roller at the
 > other end), or the solve reports "not held well enough".
 
 The dialog stays open while you click in the view; its list ticks whatever you select.
-Fixtures are drawn in the view: blue cones (fixed), balls (roller), a pin through the hole (hinge).
+Fixtures are drawn in the view: blue cones (fixed), balls (roller), a pin through the hole
+(hinge), blue arrows along the motion (enforced displacement).
 
 ### 3.5 Add loads
 
@@ -142,6 +148,7 @@ Click **Add load** and pick one of these:
 | **Pressure** | MPa | Acts perpendicular to the surface. Positive pushes **into** the part. |
 | **Traction** | MPa | Force per area in a direction you choose. |
 | **Moment** | N·mm | Twists the selected faces (2D: edges) or points about an axis you choose (right-hand rule: thumb along the axis, fingers show the turn). In 2D it is about Z: **+Z** is counter-clockwise, **−Z** clockwise. The app spreads it over the selection as forces that add up to the moment and no net force. |
+| **Bearing load** | N | A pin or bolt pushing on a **round hole**: select the inside face(s) of the hole (2D: its edge) and the direction of the force (across the hole). Like SolidWorks' bearing load, the force is spread over the half of the hole facing the load as a cosine-shaped pressure: largest in line with the force, zero at the sides and on the back half. |
 
 **A force at any point of the part:** in the load dialog set **Apply to → A point anywhere
 on the part**, press **Pick on model** and click the spot in the 3D view (or type x, y, z in
@@ -157,8 +164,8 @@ Red arrows show loads; a moment shows as arrows circling its axis.
 ![Material library](docs/images/3_material_library.png)
 
 Open **Material library**, pick a row and click **Assign to model**. You can switch units
-(MPa, GPa, psi, ksi). **New custom material...** adds your own (E, ν, yield, and density
-if you want gravity).
+(MPa, GPa, psi, ksi). **New custom material...** adds your own (E, ν, yield, density
+if you want gravity, and thermal expansion α if you want a temperature change).
 
 **2D models only:** double-click *Thickness ...* in the sidebar to set the plate thickness and
 plane stress or plane strain.
@@ -181,8 +188,21 @@ mesh again after changing them.
 
 ### 3.8 Solve
 
-Click **Solve** (F5). In the dialog you can turn on **gravity** (self-weight). The part
-needs a material, at least one fixture, and at least one load (or gravity).
+Click **Solve** (F5). In the dialog you can turn on:
+
+- **Gravity** (self-weight). Needs the material's density.
+- **Temperature change ΔT** of the whole part. It needs the material's thermal expansion α:
+  every library material has it, and custom materials can have one. A part that is free to
+  grow only gets bigger; supports that stop it growing cause thermal stress (a fully
+  restrained steel bar heated by 50 °C reaches about −117 MPa).
+
+The part needs a material, at least one fixture, and something that loads it: a load,
+gravity, a temperature change or an enforced displacement. Gravity and ΔT are listed under
+**Loads** in the sidebar.
+
+Meshing, solving and convergence studies run in the background: a small window shows the
+elapsed time, and the 3D view keeps redrawing. **Cancel** stops waiting for a solve; a
+convergence study **Stop**s after the mesh it is working on and keeps the finest result.
 
 ### 3.9 Look at the results
 
@@ -198,7 +218,8 @@ needs a material, at least one fixture, and at least one load (or gravity).
   - **Min / max labels** marks where the shown result is largest and smallest on the part.
     The box at the top left gives both values and their x, y, z positions (undeformed, in mm).
   - **Deformed shape** draws the part bent, magnified by the "x" factor (exaggerated so you can
-    see it). The thin outline is the undeformed part.
+    see it). The thin outline is the undeformed part. **Animate** swings the part between its
+    undeformed and deformed shape (press **Stop** to end); it works in section view too.
   - **Graph...** plots a result along the part (see below).
   - **Section** (3D) cuts the part with a plane to show the result *inside*. Choose X, Y or Z,
     drag the slider to move the cut, and tick **Flip** to keep the other half.
@@ -243,9 +264,12 @@ mesh controls, material (also your custom materials), mesh settings, gravity and
 again with **Open...**, or drag it onto `FEA App.bat`. The file contains a copy of the part,
 so it still opens if the original STEP / STL file is moved; send it to a teammate as it is.
 
-The mesh and results are **not** saved (they can be large and are quick to make again): after
-opening, click **Mesh** and **Solve**. The title bar shows `*` when there are unsaved changes,
-and the app asks before closing or opening another model.
+By default the mesh and results are **not** saved (they can be large and are quick to make
+again): after opening, click **Mesh** and **Solve**. To keep them, tick **File → Save mesh and
+results in project files** (the app remembers this). Opening such a file puts the exact mesh
+back, including a mesh refined by a convergence study, and solves it again, so the same results
+appear at once. The title bar shows `*` when there are unsaved changes, and the app asks before
+closing or opening another model.
 
 ## 4. Read the results correctly
 
@@ -279,9 +303,12 @@ remembers them. (The model is always solved in SI; only what you see and type ch
 | Stress, pressure, E, G | MPa (= N/mm²) | psi |
 | Density | kg/m³ | lb/in³ |
 | Gravity | m/s² | ft/s² |
+| Temperature change ΔT | °C (= K) | °F |
+| Thermal expansion α | 1/°C | 1/°F |
 
 STEP, IGES and SolidWorks parts are read in mm automatically (shown in inches when you pick
-US units). **STL files have no units: keep them in mm.**
+US units). For STL files the app asks for the unit when you open them. The app also remembers
+your unit choice for the next start.
 
 ## 6. Troubleshooting
 
@@ -301,14 +328,18 @@ US units). **STL files have no units: keep them in mm.**
 | Long run stopped making progress | Windows went to sleep and paused it. For long convergence studies keep the PC plugged in and turn sleep off. |
 | "element ... is inverted or degenerate" | Curved elements folded at a hole or fillet. The app now repairs these automatically after meshing (the Checks panel says so). If it still appears, mesh with a slightly different element size. |
 | High stress at a hole in an STL model that keeps rising | Expected: the STL hole is made of flat facets. Use the `.sldprt` or a STEP file for stresses at holes. |
+| An STL part is far too big or too small (25×, 1000×) | It was opened with the wrong unit. Open it again and pick the unit whose size looks right. |
+| "has no thermal expansion coefficient" | The material has no α. Pick a library material or make a custom material with *Enter thermal expansion*. |
+| Not sure the solver is right | **Help → Verification benchmarks** solves problems with known answers (beam, plate with hole, thick cylinder, thermal stress, ...) and compares them with hand calculations. See [docs/VERIFICATION.md](docs/VERIFICATION.md). |
 
 ## 7. Limits
 
 - **Linear static only:** small deflections, linear-elastic material, no contact, no dynamics.
 - **One material per model.**
-- **Temperature loads:** the solver includes thermal strain (Hooke's law with ΔT), but the app
-  always uses ΔT = 0.
-- **Project files keep the set-up, not the mesh or results:** mesh and solve again after opening.
+- **Temperature:** one uniform temperature change for the whole part (no heat flow, no
+  temperature that varies through the part).
+- **Project files keep the set-up;** the mesh and results only when *Save mesh and results* is
+  ticked. A `.msh` model is meshed again from its file instead.
 - **Undo** covers the model set-up only, not meshing or solving.
 - **A pin / hinge is ideal:** the hole keeps its round shape against a rigid pin and the part
   turns freely. Real pins have clearance and contact; the stress right at the hole edge is an
