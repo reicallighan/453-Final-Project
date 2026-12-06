@@ -607,3 +607,65 @@ def test_save_and_open_project_in_window(window, app, monkeypatch, tmp_path):
     window.open_file(str(path))
     assert window.project.project_path == path and len(window.project.loads) == 1
     assert not window.showing_results and "beam.feaproj" in window.windowTitle()
+
+
+def test_stl_unit_question(window, app, monkeypatch, tmp_path):
+    import gmsh
+
+    p = window.project
+    p.new_shape("box", length=50, width=20, height=10)
+    p.display_data()
+    gmsh.write(str(tmp_path / "box.stl"))
+    asked = []
+
+    def get_item(parent, title, label, items, current, editable):
+        asked.append((label, items, current))
+        return next(i for i in items if i.startswith("inches")), True
+    monkeypatch.setattr(QtWidgets.QInputDialog, "getItem", get_item)
+    window._ask_stl_unit = True
+    window.setAttribute(QtCore.Qt.WA_DontShowOnScreen, False)
+    try:
+        window.open_file(str(tmp_path / "box.stl"))
+    finally:
+        window.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)
+    assert len(asked) == 1 and "50 × 20 × 10" in asked[0][0]
+    assert any("1270 × 508 × 254 mm" in i for i in asked[0][1])
+    assert p.stl_unit == "in" and np.allclose(p.bounding_box()[1], [1270, 508, 254])
+    # hidden windows do not ask: SI takes mm
+    window._ask_stl_unit = False
+    window.open_file(str(tmp_path / "box.stl"))
+    assert p.stl_unit == "mm" and np.allclose(p.bounding_box()[1], [50, 20, 10])
+
+
+def test_recent_files_menu(window, app, monkeypatch, tmp_path):
+    from fea.gui import app_settings
+
+    app_settings.clear_recent_files()
+    p = _solved_box(window)
+    path = tmp_path / "recent.feaproj"
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", lambda *a, **k: (str(path), ""))
+    assert window.save_project()
+    assert app_settings.recent_files() == [str(path.resolve())]
+    window._fill_recent_menu()
+    entries = [a for a in window.recent_menu.actions() if a.text().startswith("&1")]
+    assert len(entries) == 1 and "recent.feaproj" in entries[0].text()
+    p.new_shape("box")
+    window._after_model_loaded()
+    entries[0].trigger()                                  # re-opens the project
+    assert window.project.project_path == path.resolve() and len(window.project.loads) == 1
+    window._clear_recent()
+    assert app_settings.recent_files() == []
+    path.unlink()                                          # missing files drop out of the list
+    app_settings.add_recent_file(tmp_path)                 # (a folder is not a file either)
+    assert app_settings.recent_files() == []
+
+
+def test_units_choice_is_remembered(window):
+    from fea.gui import app_settings, units
+
+    window.set_units("US")
+    try:
+        assert app_settings.value("units") == "US"
+    finally:
+        window.set_units("SI")
+    assert app_settings.value("units") == "SI" and units.system() == "SI"

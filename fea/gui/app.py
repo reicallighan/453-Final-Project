@@ -71,6 +71,16 @@ def run(path: str | None = None, *, smoke_test: bool = False) -> int:
         box.exec()
 
     sys.excepthook = excepthook
+    from . import app_settings, units
+
+    if smoke_test:   # never touch the user's settings (recent files, units)
+        import tempfile
+
+        os.environ["FEA_APP_SETTINGS"] = os.path.join(tempfile.mkdtemp(prefix="fea-smoke-"), "settings.ini")
+    try:
+        units.set_system(app_settings.value("units", "SI", str))
+    except Exception:
+        pass
     window = MainWindow()
     if smoke_test:   # check an installation: model, mesh, solve, results view, charts - then quit
         from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg  # noqa: F401 (charts)

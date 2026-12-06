@@ -24,9 +24,9 @@ from .dialogs import (
     ReportDialog,
     SolveDialog,
 )
-from . import units
-from .project import (DIM_NAMES, OPEN_FILE_FILTER, PROJECT_EXTENSION, SOLIDWORKS_EXTENSIONS, Fixture, Load,
-                      MeshControl, Project, SplitLine)
+from . import app_settings, units
+from .project import (DIM_NAMES, OPEN_FILE_FILTER, PROJECT_EXTENSION, SOLIDWORKS_EXTENSIONS, STL_EXTENSIONS,
+                      STL_UNITS, Fixture, Load, MeshControl, Project, SplitLine, stl_size)
 from .viewer import (COLOR_CONTROL, COLOR_FIXTURE, COLOR_LOAD, COLOR_SCHEMES, COLOR_SPLIT, ModelViewer,
                      auto_scale)
 
@@ -100,6 +100,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._scale: float | None = None
         self._thread: QtCore.QThread | None = None
         self._ask_to_save = not off_screen      # "save changes?" when a model would be replaced / closed
+        self._ask_stl_unit = not off_screen     # hidden windows (tests) take the unit system's default
         self._section_timer = QtCore.QTimer(self)
         self._section_timer.setSingleShot(True)
         self._section_timer.setInterval(60)
@@ -193,6 +194,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         m = self.menuBar().addMenu("&File")
         m.addAction(self.act_open)
+        self.recent_menu = m.addMenu("Open recent")
+        self.recent_menu.aboutToShow.connect(self._fill_recent_menu)
+        self._fill_recent_menu()
         m.addAction(self.act_new)
         m.addAction(self.act_save)
         m.addAction(self.act_save_as)
@@ -587,11 +591,42 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as exc:
             self._error("Could not save project", exc)
             return False
+        self._remember_file(saved)
         self.refresh()
         self.statusBar().showMessage(f"Saved {saved}", 8000)
         return True
 
-    def open_file(self, path: str | None = None) -> None:
+    def _remember_file(self, path) -> None:
+        try:
+            app_settings.add_recent_file(path)
+        except Exception:                    # settings are a convenience: never fail an open / save
+            pass
+        self._fill_recent_menu()
+
+    def _fill_recent_menu(self) -> None:
+        menu = self.recent_menu
+        menu.clear()
+        try:
+            files = app_settings.recent_files()
+        except Exception:
+            files = []
+        for i, f in enumerate(files):
+            a = menu.addAction(f"&{i + 1}  {Path(f).name}")
+            a.setToolTip(f)
+            a.setStatusTip(f)
+            a.triggered.connect(lambda _c=False, f=f: self.open_file(f))
+        if not files:
+            menu.addAction("(no recent files)").setEnabled(False)
+        menu.addSeparator()
+        clear = menu.addAction("Clear list")
+        clear.setEnabled(bool(files))
+        clear.triggered.connect(self._clear_recent)
+
+    def _clear_recent(self) -> None:
+        app_settings.clear_recent_files()
+        self._fill_recent_menu()
+
+    def open_file(self, path: str | None = None, *, stl_unit: str | None = None) -> None:
         if not self._maybe_save():
             return
         if not path:
@@ -602,18 +637,51 @@ class MainWindow(QtWidgets.QMainWindow):
         if p.suffix.lower() in SOLIDWORKS_EXTENSIONS:
             self._open_sldprt(p)
             return
+        if p.suffix.lower() in STL_EXTENSIONS and stl_unit is None:
+            stl_unit = self._choose_stl_unit(p)
+            if stl_unit is None:
+                return
         try:
             with self._busy(f"Opening {p.name}..."):
-                self.project.open(p)
+                self.project.open(p, stl_unit=stl_unit or "mm")
         except Exception as exc:
             self._error("Could not open file", exc)
             self.refresh(redraw=True)
             return
         self._after_model_loaded()
+        self._remember_file(p)
+        if p.suffix.lower() in STL_EXTENSIONS and self.project.stl_unit != "mm":
+            self.statusBar().showMessage(f"{p.name}: STL numbers read as {self.project.stl_unit}, "
+                                         "scaled to mm.", 10000)
         if p.suffix.lower() == PROJECT_EXTENSION:
             self._sync_unit_actions()
             note = f"  ({self.project.geometry_note})" if self.project.geometry_note else ""
             self.statusBar().showMessage(f"Opened project {p.name}. Mesh and solve to see results.{note}", 12000)
+
+    def _choose_stl_unit(self, p: Path) -> str | None:
+        """Ask what unit the numbers in an STL file are in (STL stores none); None: cancelled."""
+        default = "in" if units.is_us() else "mm"
+        if not self._ask_stl_unit or self.testAttribute(QtCore.Qt.WA_DontShowOnScreen):
+            return default
+        try:
+            size = stl_size(p)
+        except Exception:                      # let Gmsh report the problem when opening
+            return default
+        names = {"mm": "millimetres", "cm": "centimetres", "m": "metres", "in": "inches"}
+        raw = " × ".join(f"{v:.4g}" for v in size)
+        items, keys = [], []
+        for key, k in STL_UNITS.items():
+            mm = size * k
+            shown = " × ".join(f"{units.to_display(v, 'length'):.4g}" for v in mm)
+            items.append(f"{names[key]}: part is {shown} {units.unit('length')}")
+            keys.append(key)
+        choice, ok = QtWidgets.QInputDialog.getItem(
+            self, "STL units",
+            f"STL files store no units. {p.name} measures {raw} in its own numbers.\n"
+            "What unit was the part exported in?", items, keys.index(default), False)
+        if not ok:
+            return None
+        return keys[items.index(choice)]
 
     def _open_sldprt(self, p: Path) -> None:
         from ..cad_import import solidworks_available
@@ -649,6 +717,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._error("Could not open converted part", e)
                 return
             self._after_model_loaded()
+            self._remember_file(p)
 
         self._worker.finished.connect(done)
         self._thread.start()
@@ -828,6 +897,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def set_units(self, key: str) -> None:
         """Show and type values in SI (mm, N, MPa) or US (in, lbf, psi) units."""
         units.set_system(key)
+        try:
+            app_settings.set_value("units", key)      # the next start uses the same units
+        except Exception:
+            pass
         self._sync_unit_actions()
         self._close_item_dialog()        # its numbers are in the old units
         self.refresh()

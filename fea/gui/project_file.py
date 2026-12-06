@@ -134,6 +134,8 @@ def save(project: Project, path: str | os.PathLike) -> Path:
     with tempfile.TemporaryDirectory(prefix="megn453-fea-save-") as tmp:
         member, kind = _geometry_file(project, Path(tmp))
         data["geometry"] = {"file": member, "kind": kind}
+        if kind == "stl":
+            data["geometry"]["stl_unit"] = project.stl_unit
         part = Path(tmp) / "out.feaproj"
         with zipfile.ZipFile(part, "w", compression=zipfile.ZIP_DEFLATED) as z:
             z.writestr("project.json", json.dumps(data, indent=2))
@@ -169,7 +171,8 @@ def load(project: Project, path: str | os.PathLike) -> None:
     geometry = folder / member
     source = Path(data["source"]) if data.get("source") else None
     try:
-        project._load_file(geometry, display_name=data.get("name") or path.stem, source=source or path)
+        project._load_file(geometry, display_name=data.get("name") or path.stem, source=source or path,
+                           stl_unit=data["geometry"].get("stl_unit", "mm"))
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
         raise

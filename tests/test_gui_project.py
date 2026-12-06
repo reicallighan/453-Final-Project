@@ -920,3 +920,31 @@ def test_report_html(project):
                  "Total reactions", "Equilibrium is satisfied", "<img", "factor of safety"):
         assert text in page
     assert "1000" in page.split("Total reactions")[1].split("</tr>")[0]   # Fz of the reactions
+
+
+def test_stl_units(project, tmp_path):
+    import gmsh
+    from fea.gui.project import stl_size
+
+    project.new_shape("box", length=50, width=20, height=10)
+    project.display_data()
+    for binary in (0, 1):
+        gmsh.option.setNumber("Mesh.Binary", binary)
+        gmsh.write(str(tmp_path / f"box{binary}.stl"))
+        assert np.allclose(stl_size(tmp_path / f"box{binary}.stl"), [50, 20, 10])
+    gmsh.option.setNumber("Mesh.Binary", 0)
+    with pytest.raises(ValueError, match="unknown STL unit"):
+        project.open(tmp_path / "box1.stl", stl_unit="ft")
+    project.open(tmp_path / "box1.stl", stl_unit="in")
+    assert np.allclose(project.bounding_box()[1] - project.bounding_box()[0], [1270, 508, 254])
+    volume, _ = project._stl_measures
+    assert volume == pytest.approx(10_000 * 25.4 ** 3)
+    project.generate_mesh(MeshSettings(size=100, order=1))      # re-merging the STL keeps the scale
+    assert np.allclose(project.mesh.nodes.max(axis=0), [1270, 508, 254])
+    path = project.save_project(tmp_path / "inch.feaproj")
+    other = Project()
+    try:
+        other.open(path)
+        assert other.stl_unit == "in" and np.allclose(other.bounding_box()[1], [1270, 508, 254])
+    finally:
+        other.close()

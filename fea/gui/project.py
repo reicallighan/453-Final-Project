@@ -50,11 +50,15 @@ __all__ = [
     "DisplayData",
     "OPEN_FILE_FILTER",
     "SHAPES",
+    "STL_UNITS",
+    "stl_size",
 ]
 
 PROJECT_EXTENSION = ".feaproj"
 GEOMETRY_EXTENSIONS = (".step", ".stp", ".iges", ".igs", ".brep", ".xao", ".geo")
 STL_EXTENSIONS = (".stl",)
+#: Length units an STL file can be in (STL stores bare numbers), as mm per file unit.
+STL_UNITS = {"mm": 1.0, "cm": 10.0, "m": 1000.0, "in": 25.4}
 SOLIDWORKS_EXTENSIONS = (".sldprt",)
 MESH_EXTENSIONS = (".msh",)
 SUPPORTED_EXTENSIONS = GEOMETRY_EXTENSIONS + STL_EXTENSIONS + SOLIDWORKS_EXTENSIONS + MESH_EXTENSIONS
@@ -79,6 +83,29 @@ SHAPES = {
 }
 
 _FEA_GROUP_PREFIX = "fea_"
+
+
+def stl_size(path: str | os.PathLike) -> np.ndarray:
+    """Bounding-box size (dx, dy, dz) of an STL file in its own (unknown) unit.
+
+    Reads binary and ASCII STL directly, without Gmsh, so the GUI can ask for the unit before
+    opening the file.
+    """
+    p = Path(path)
+    raw = p.read_bytes()
+    n = int.from_bytes(raw[80:84], "little") if len(raw) >= 84 else -1
+    if n >= 0 and len(raw) == 84 + 50 * n:
+        rec = np.frombuffer(raw, dtype=np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]),
+                            count=n, offset=84)
+        xyz = rec["v"].reshape(-1, 3).astype(float)
+    else:
+        import re
+
+        nums = re.findall(rb"vertex\s+(\S+)\s+(\S+)\s+(\S+)", raw)
+        xyz = np.array(nums, dtype=float).reshape(-1, 3)
+    if not len(xyz):
+        raise ValueError(f"{p.name} contains no triangles")
+    return xyz.max(axis=0) - xyz.min(axis=0)
 
 
 # ---------------------------------------------------------------------------
@@ -349,6 +376,7 @@ class Project:
         self._loaded_from: Path | None = None   # the file Gmsh read (e.g. the STEP made from a .sldprt)
         self._stl_source: Path | None = None
         self._stl_measures: tuple[float, float] | None = None
+        self.stl_unit = "mm"             # unit of the numbers in the STL file (scaled to mm on open)
         self._preview = False
         self._counter = {"fixture": 0, "load": 0, "split": 0, "control": 0}
         self._fea_groups: list[tuple[int, int]] = []
@@ -391,8 +419,12 @@ class Project:
         return self._mesh_only
 
     # ------------------------------------------------------------------ loading
-    def open(self, path: str | os.PathLike) -> None:
-        """Open a geometry or mesh file (STEP, IGES, BREP, GEO, STL, SLDPRT, MSH)."""
+    def open(self, path: str | os.PathLike, *, stl_unit: str = "mm") -> None:
+        """Open a geometry or mesh file (STEP, IGES, BREP, GEO, STL, SLDPRT, MSH).
+
+        ``stl_unit``: the length unit of the numbers in an STL file (``mm, cm, m, in``); the part
+        is scaled to mm. Other formats carry their unit (STEP, IGES) or are taken as mm.
+        """
         p = Path(path).expanduser().resolve()
         if not p.is_file():
             raise FileNotFoundError(f"file not found: {p}")
@@ -407,10 +439,12 @@ class Project:
 
             self._load_file(convert_sldprt_to_step(p), display_name=p.name, source=p)
         else:
-            self._load_file(p, display_name=p.name, source=p)
+            self._load_file(p, display_name=p.name, source=p, stl_unit=stl_unit)
 
-    def _load_file(self, p: Path, *, display_name: str, source: Path) -> None:
+    def _load_file(self, p: Path, *, display_name: str, source: Path, stl_unit: str = "mm") -> None:
         gmsh = self._gmsh
+        if p.suffix.lower() in STL_EXTENSIONS and stl_unit not in STL_UNITS:
+            raise ValueError(f"unknown STL unit {stl_unit!r}; use one of {', '.join(STL_UNITS)}")
         self._begin_new_model()
         ext = p.suffix.lower()
         gmsh.option.setString("Geometry.OCCTargetUnit", "MM")   # STEP/IGES -> mm (see docs)
@@ -422,7 +456,12 @@ class Project:
         self._loaded_from = p
         if ext in STL_EXTENSIONS:
             self._stl_source = p
-            self._make_stl_volume()
+            self.stl_unit = stl_unit
+            try:
+                self._make_stl_volume()
+            except Exception:
+                self._reset_model()
+                raise
         elif ext in MESH_EXTENSIONS:
             if not len(gmsh.model.mesh.getElementTypes()):
                 self._reset_model()
@@ -441,6 +480,9 @@ class Project:
     def _make_stl_volume(self) -> None:
         """Turn an STL triangulation into selectable faces and a meshable volume."""
         gmsh = self._gmsh
+        k = STL_UNITS.get(self.stl_unit, 1.0)
+        if k != 1.0:                                    # file units -> mm
+            gmsh.model.mesh.affineTransform([k, 0, 0, 0, 0, k, 0, 0, 0, 0, k, 0])
         self._stl_measures = self._stl_volume_and_area()
         gmsh.model.mesh.classifySurfaces(40 * math.pi / 180, True, True, math.pi)
         gmsh.model.mesh.createGeometry()
