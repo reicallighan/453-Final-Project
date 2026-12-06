@@ -144,6 +144,8 @@ class Fixture:
                    free to slide along it (faces in 3D, edges in 2D; any orientation, flat or curved).
     kind "hinge":  pin / hinge on a round hole - no sideways (radial) motion, free to rotate about
                    the hole's axis; ``axial`` also stops sliding along the axis (3D).
+    kind "displacement": enforced (prescribed) displacement - the listed components move by
+                   ``values`` (mm, one per component in ``components``); the others are free.
     """
 
     name: str
@@ -152,9 +154,18 @@ class Fixture:
     components: str = "xyz"     # kind "fixed": any of "x", "y", "z"
     kind: str = "fixed"
     axial: bool = True          # kind "hinge" (3D): also fix sliding along the axis
+    values: tuple[float, ...] = ()   # kind "displacement": mm, one per letter of ``components``
+
+    @property
+    def is_moving(self) -> bool:
+        """An enforced displacement that is not zero (it loads the part by itself)."""
+        return self.kind == "displacement" and any(abs(v) > 0 for v in self.values)
 
     def describe(self, ndim: int = 3) -> str:
         where = _entities_text(self.dim, self.tags)
+        if self.kind == "displacement":
+            parts = [f"{c.upper()} = {units.fmt(v, 'length', 5)}" for c, v in zip(self.components, self.values)]
+            return f"Displacement {', '.join(parts)} on {where}"
         if self.kind == "roller":
             return f"Roller (slides, no motion through) on {where}"
         if self.kind == "hinge":
@@ -264,6 +275,7 @@ class _State:
     mesh_settings: "MeshSettings"
     gravity: tuple
     counter: tuple
+    delta_T: float = 0.0
     geometry: int = field(default=0, compare=False)   # geometry version the entity tags refer to
 
 
@@ -291,6 +303,8 @@ def _change_text(before: _State, after: _State) -> str:
         return "mesh settings"
     if before.gravity != after.gravity:
         return "gravity"
+    if before.delta_T != after.delta_T:
+        return "temperature change"
     return "change"
 
 
@@ -383,6 +397,7 @@ class Project:
         self.gravity_on = False
         self.gravity_direction: tuple[float, float, float] | None = None   # None: -y (2D) / -z (3D)
         self.gravity_magnitude = 9.80665                                  # m/s^2
+        self.delta_T = 0.0               # uniform temperature change, K (needs the material's alpha)
         self.result: StaticResult | None = None
         self.convergence = None          # last ConvergenceStudy
         self.mesh_note = ""              # e.g. "adaptive, 4 iterations"
@@ -728,7 +743,7 @@ class Project:
     def allowed_dims(self, what: str) -> list[int]:
         """Entity dimensions a fixture / load kind can be applied to."""
         boundary = self.model_dim - 1
-        if what == "fixture":
+        if what in ("fixture", "displacement"):
             return list(range(0, self.model_dim))
         if what in ("roller", "hinge", "split"):
             return [boundary]
@@ -765,10 +780,12 @@ class Project:
         return f"{prefix}-{self._counter[kind]}"
 
     def make_fixture(self, dim: int, tags, components: str = "xyz", name: str | None = None,
-                     kind: str = "fixed", axial: bool = True) -> Fixture:
+                     kind: str = "fixed", axial: bool = True, values=None) -> Fixture:
         kind = kind.lower()
-        if kind not in ("fixed", "roller", "hinge"):
+        if kind not in ("fixed", "roller", "hinge", "displacement"):
             raise ValueError(f"unknown fixture type {kind!r}")
+        if kind == "displacement":
+            return self._make_displacement(dim, tags, components, values, name)
         if kind in ("roller", "hinge"):
             what = "roller" if kind == "roller" else "pin / hinge"
             tags = self._check_entities(dim, tags, self.allowed_dims(kind), what)
@@ -786,12 +803,42 @@ class Project:
             raise ValueError("choose at least one direction to fix")
         return Fixture(name or self._next_name("fixture", "Fixture"), dim, tags, comps)
 
+    def _make_displacement(self, dim, tags, components, values, name) -> Fixture:
+        tags = self._check_entities(dim, tags, self.allowed_dims("displacement"), "enforced displacement")
+        if values is None:
+            raise ValueError("give the displacement of each chosen direction")
+        if isinstance(values, dict):
+            by_axis = {str(k).lower()[-1]: v for k, v in values.items()}
+        else:
+            vals = list(values)
+            letters = "".join(c for c in "xyz" if c in components.lower())
+            if len(vals) == len(letters):
+                by_axis = dict(zip(letters, vals))
+            elif len(vals) in (2, 3):
+                by_axis = dict(zip("xyz", vals))
+            else:
+                raise ValueError("give one displacement value per chosen direction")
+        comps = "".join(c for c in "xyz"[: self.ndim] if c in components.lower() and c in by_axis)
+        if self.ndim == 2 and "z" in components.lower() and not comps:
+            raise ValueError("a 2D model has no z direction")
+        if not comps:
+            raise ValueError("choose at least one direction to move")
+        out = []
+        for c in comps:
+            v = float(by_axis[c])
+            if not math.isfinite(v):
+                raise ValueError(f"displacement {c.upper()} must be a number")
+            out.append(v)
+        return Fixture(name or self._next_name("fixture", "Fixture"), dim, tags, comps, "displacement",
+                       values=tuple(out))
+
     def add_fixture(self, dim: int, tags, components: str = "xyz", name: str | None = None,
-                    kind: str = "fixed", axial: bool = True) -> Fixture:
+                    kind: str = "fixed", axial: bool = True, values=None) -> Fixture:
         """Add a support: ``kind`` "fixed" (listed components zero; all = clamped), "roller"
-        (no motion through the face, slides along it) or "hinge" (round hole: rotates about its
-        axis; ``axial`` also stops axial sliding)."""
-        f = self.make_fixture(dim, tags, components, name, kind, axial)
+        (no motion through the face, slides along it), "hinge" (round hole: rotates about its
+        axis; ``axial`` also stops axial sliding) or "displacement" (the listed components move by
+        ``values`` mm: a tuple per component or a dict like ``{"x": 0.1}``)."""
+        f = self.make_fixture(dim, tags, components, name, kind, axial, values)
         self.fixtures.append(f)
         self._changed()
         return f
@@ -1152,7 +1199,7 @@ class Project:
         return _State(tuple(self.fixtures), tuple(self.loads), tuple(self.split_lines), tuple(self.mesh_controls),
                       self.material, self.thickness, self.plane, self.mesh_settings,
                       (self.gravity_on, self.gravity_direction, self.gravity_magnitude),
-                      tuple(sorted(self._counter.items())), self._geometry_version)
+                      tuple(sorted(self._counter.items())), self.delta_T, self._geometry_version)
 
     def reset_history(self) -> None:
         """Forget the undo history; the current model becomes the first state."""
@@ -1254,6 +1301,7 @@ class Project:
             self.thickness, self.plane = st.thickness, st.plane
             self.mesh_settings = st.mesh_settings
             self.gravity_on, self.gravity_direction, self.gravity_magnitude = st.gravity
+            self.delta_T = st.delta_T
             self._counter = dict(st.counter)
             if (self.mesh_settings, tuple(self.mesh_controls)) != before:
                 self.mesh_is_current = False
@@ -1695,6 +1743,8 @@ class Project:
                 lc.roller(group)
             elif f.kind == "hinge":
                 lc.hinge(group, axial=f.axial)
+            elif f.kind == "displacement":
+                lc.displacement(group, **{f"u{c}": v for c, v in zip(f.components, f.values)})
             else:
                 lc.fix(group, f.components[: 3])
         for i, ld in enumerate(self.loads):
@@ -1743,6 +1793,21 @@ class Project:
         self.gravity_on = bool(on)
         self._changed()
 
+    def set_temperature_change(self, delta_T: float) -> None:
+        """Uniform temperature change of the whole part, K (= degrees C); 0 turns it off."""
+        dt = float(delta_T)
+        if not math.isfinite(dt):
+            raise ValueError("temperature change must be a number")
+        if abs(dt) > 2000:
+            raise ValueError("temperature change must be within +-2000 K (linear elasticity)")
+        self.delta_T = dt
+        self._changed()
+
+    @property
+    def has_loading(self) -> bool:
+        """Something loads the part: a load, gravity, a temperature change or a moving support."""
+        return bool(self.loads or self.gravity_on or self.delta_T or any(f.is_moving for f in self.fixtures))
+
     def gravity_vector(self) -> np.ndarray:
         d = self.gravity_direction or ((0.0, -1.0, 0.0) if self.ndim == 2 else (0.0, 0.0, -1.0))
         return (self.gravity_magnitude * np.asarray(d))[: self.ndim]
@@ -1757,13 +1822,18 @@ class Project:
             raise ValueError("mesh the model first (Mesh button)")
         if not self.fixtures:
             raise ValueError("add at least one fixture: an unsupported part moves freely and cannot be solved")
-        if not self.loads and not self.gravity_on:
-            raise ValueError("add a load (or turn on gravity) first")
+        if not self.has_loading:
+            raise ValueError("add a load (or gravity, a temperature change or an enforced displacement) first")
         if self.gravity_on and self.material.density is None:
             raise ValueError(f"{self.material.name} has no density, so gravity cannot be applied")
+        if self.delta_T and self.material.alpha is None:
+            raise ValueError(f"{self.material.name} has no thermal expansion coefficient, so a temperature "
+                             "change cannot be applied (give one in a custom material)")
         lc = self.build_load_case()
         self.result = solve_static(lc, self.material, plane=self.plane,
-                                   gravity=self.gravity_vector() if self.gravity_on else None)
+                                   gravity=self.gravity_vector() if self.gravity_on else None,
+                                   alpha=(self.material.alpha or 0.0) if self.delta_T else 0.0,
+                                   delta_T=self.delta_T)
         self._result_version = self._version
         return self.result
 
@@ -1899,7 +1969,15 @@ class Project:
                    ("warning", "No material assigned (Material Library)"))
         out.append(("ok", f"{len(self.fixtures)} fixture(s)") if self.fixtures else
                    ("warning", "No fixtures: the part could move freely"))
-        out.append(("ok", f"{len(self.loads)} load(s)") if self.loads else ("warning", "No loads"))
+        if self.loads:
+            out.append(("ok", f"{len(self.loads)} load(s)"))
+        elif not self.has_loading:
+            out.append(("warning", "No loads"))
+        if self.delta_T:
+            if self.material is not None and self.material.alpha is None:
+                out.append(("warning", f"Temperature change: {self.material.name} has no thermal expansion"))
+            else:
+                out.append(("ok", f"Temperature change {units.fmt(self.delta_T, 'temperature_change', 4)}"))
         if self.mesh is None:
             out.append(("warning", "Not meshed yet (Mesh button)"))
         elif not self.mesh_is_current:

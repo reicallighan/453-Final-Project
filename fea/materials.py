@@ -78,6 +78,8 @@ class Material:
         Condition / notes, e.g. ``"annealed"``.
     density : float, optional
         Mass density in kg/m^3 (only needed for gravity loads).
+    alpha : float, optional
+        Coefficient of thermal expansion, 1/K (only needed for a temperature change).
     """
 
     name: str
@@ -87,6 +89,7 @@ class Material:
     G: float | None = None
     description: str = ""
     density: float | None = None
+    alpha: float | None = None
 
     def __post_init__(self) -> None:
         if not self.name or not str(self.name).strip():
@@ -105,6 +108,11 @@ class Material:
             if not isinstance(self.density, (int, float)) or not self.density > 0:
                 raise ValueError(f"{self.name}: density must be a positive number (kg/m^3), got {self.density!r}")
             object.__setattr__(self, "density", float(self.density))
+        if self.alpha is not None:
+            if not isinstance(self.alpha, (int, float)) or not 0 < self.alpha < 1e-3:
+                raise ValueError(f"{self.name}: thermal expansion must be a positive number in 1/K "
+                                 f"(e.g. 1.2e-5 for steel), got {self.alpha!r}")
+            object.__setattr__(self, "alpha", float(self.alpha))
 
         g_isotropic = self.E / (2.0 * (1.0 + self.nu))
         if self.G is None:
@@ -168,25 +176,26 @@ def _key(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", str(text).lower())
 
 
-# Typical room-temperature properties, MPa. G is derived from E and nu.
+# Typical room-temperature properties, MPa. G is derived from E and nu. Thermal expansion is the
+# mean coefficient near room temperature (20-100 C), 1/K.
 _LIBRARY_DATA = [
-    # name,                          E (MPa),  nu,    Sy (MPa), condition,             density (kg/m^3)
-    ("Structural Steel ASTM A36",     200_000, 0.26,  250, "hot rolled plate/shapes", 7850),
-    ("Steel AISI 1018",               205_000, 0.29,  370, "cold drawn",              7870),
-    ("Steel AISI 4140",               205_000, 0.29,  417, "annealed",                7850),
-    ("Stainless Steel 304",           193_000, 0.29,  215, "annealed",                8000),
-    ("Aluminum 6061-T6",               68_900, 0.33,  276, "T6 temper",               2700),
-    ("Aluminum 7075-T6",               71_700, 0.33,  503, "T6 temper",               2810),
-    ("Aluminum 2024-T3",               73_100, 0.33,  345, "T3 temper",               2780),
-    ("Titanium Ti-6Al-4V",            113_800, 0.342, 880, "Grade 5, annealed",       4430),
-    ("Copper C11000",                 115_000, 0.31,   69, "annealed",                8890),
-    ("Brass C26000",                  110_000, 0.375,  75, "cartridge brass, annealed", 8530),
+    # name,                          E (MPa),  nu,    Sy (MPa), condition,           density (kg/m^3), alpha (1/K)
+    ("Structural Steel ASTM A36",     200_000, 0.26,  250, "hot rolled plate/shapes", 7850, 11.7e-6),
+    ("Steel AISI 1018",               205_000, 0.29,  370, "cold drawn",              7870, 12.0e-6),
+    ("Steel AISI 4140",               205_000, 0.29,  417, "annealed",                7850, 12.3e-6),
+    ("Stainless Steel 304",           193_000, 0.29,  215, "annealed",                8000, 17.3e-6),
+    ("Aluminum 6061-T6",               68_900, 0.33,  276, "T6 temper",               2700, 23.6e-6),
+    ("Aluminum 7075-T6",               71_700, 0.33,  503, "T6 temper",               2810, 23.6e-6),
+    ("Aluminum 2024-T3",               73_100, 0.33,  345, "T3 temper",               2780, 23.2e-6),
+    ("Titanium Ti-6Al-4V",            113_800, 0.342, 880, "Grade 5, annealed",       4430,  8.6e-6),
+    ("Copper C11000",                 115_000, 0.31,   69, "annealed",                8890, 17.0e-6),
+    ("Brass C26000",                  110_000, 0.375,  75, "cartridge brass, annealed", 8530, 19.9e-6),
 ]
 
 #: The built-in materials, keyed by display name.
 MATERIAL_LIBRARY: dict[str, Material] = {
-    name: Material(name, E=E, nu=nu, yield_strength=sy, description=cond, density=rho)
-    for name, E, nu, sy, cond, rho in _LIBRARY_DATA
+    name: Material(name, E=E, nu=nu, yield_strength=sy, description=cond, density=rho, alpha=a)
+    for name, E, nu, sy, cond, rho, a in _LIBRARY_DATA
 }
 
 

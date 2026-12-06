@@ -472,6 +472,17 @@ class ModelViewer(QtWidgets.QWidget):
             actors.append(self.plotter.add_mesh(pv.merge(balls), color=COLOR_FIXTURE, pickable=False,
                                                 reset_camera=False))
             return actors
+        if f.is_moving and len(pts):            # enforced displacement: arrows along the motion
+            v = np.zeros(3)
+            for c, val in zip(f.components, f.values):
+                v["xyz".index(c)] = val
+            v /= np.linalg.norm(v)
+            length = 0.05 * self.project.size
+            arrows = [pv.Arrow(start=p, direction=v, scale=length, tip_length=0.35, tip_radius=0.14,
+                               shaft_radius=0.05) for p in pts[: 8]]
+            actors.append(self.plotter.add_mesh(pv.merge(arrows), color=COLOR_FIXTURE, pickable=False,
+                                                reset_camera=False))
+            return actors
         if len(pts):
             size = 0.025 * self.project.size
             cones = []

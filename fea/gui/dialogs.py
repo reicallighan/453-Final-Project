@@ -215,12 +215,14 @@ class _ItemDialog(QtWidgets.QDialog):
 
 
 class FixtureDialog(_ItemDialog):
-    """Add or edit a support: fixed, fixed in chosen directions, roller, or pin / hinge."""
+    """Add or edit a support: fixed, fixed in chosen directions, roller, pin / hinge, or an
+    enforced displacement."""
 
     KINDS = [("Fixed (all directions)", "fixed"),
              ("Fixed in selected directions (X / Y / Z)", "directions"),
              ("Roller / sliding (no motion through the face)", "roller"),
-             ("Pin / hinge (round hole: rotates about its axis)", "hinge")]
+             ("Pin / hinge (round hole: rotates about its axis)", "hinge"),
+             ("Enforced displacement (moves by a set amount)", "displacement")]
 
     def __init__(self, project: Project, fixture: Fixture | None = None, selection=None, parent=None) -> None:
         super().__init__(project, "Edit fixture" if fixture else "Add fixture", parent)
@@ -243,10 +245,27 @@ class FixtureDialog(_ItemDialog):
         row.setContentsMargins(0, 0, 0, 0)
         self.axial = QtWidgets.QCheckBox("Also stop sliding along the hole axis")
         self.axial.setChecked(True if fixture is None else fixture.axial)
+        # enforced displacement: a tick and a value per direction (unticked = free)
+        self.move_boxes, self.move_values = {}, {}
+        grid = QtWidgets.QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        moved = dict(zip(fixture.components, fixture.values)) if fixture and fixture.kind == "displacement" else {}
+        for i, c in enumerate("xyz"[: project.ndim]):
+            cb = QtWidgets.QCheckBox(c.upper())
+            cb.setChecked(c in moved if fixture and fixture.kind == "displacement" else True)
+            spin = UnitSpin(moved.get(c, 0.0), "length", minimum=-1e6, maximum=1e6, decimals=5)
+            cb.toggled.connect(spin.setEnabled)
+            spin.setEnabled(cb.isChecked())
+            grid.addWidget(cb, i, 0)
+            grid.addWidget(spin, i, 1)
+            self.move_boxes[c], self.move_values[c] = cb, spin
+        self.move_widget = QtWidgets.QWidget()
+        self.move_widget.setLayout(grid)
         self.form.addRow("Name", self.name)
         self.form.addRow("Type", self.kind)
         self.form.addRow("Directions", self.dirs_widget)
         self.form.addRow("", self.axial)
+        self.form.addRow("Move by", self.move_widget)
         self.info = _help("")
         self.picker = EntityPicker(project, project.allowed_dims("fixture"))
         self.kind.currentIndexChanged.connect(self._kind_changed)
@@ -271,6 +290,7 @@ class FixtureDialog(_ItemDialog):
         boundary = DIM_NAMES[p.model_dim - 1].lower() + "s"
         self.form.setRowVisible(self.dirs_widget, kind == "directions")
         self.form.setRowVisible(self.axial, kind == "hinge" and p.ndim == 3)
+        self.form.setRowVisible(self.move_widget, kind == "displacement")
         if kind != "directions":
             for cb in self.boxes.values():
                 cb.setChecked(True)
@@ -284,6 +304,9 @@ class FixtureDialog(_ItemDialog):
             "hinge": f"Pin / hinge: select the inside of a round hole ({boundary}). The hole cannot move "
                      "sideways, so the part can only rotate about the hole's axis. Add another support "
                      "elsewhere, or the part spins freely.",
+            "displacement": "Enforced displacement: the ticked directions move by exactly the given amount "
+                            "(0 holds them in place); unticked directions are free. Use it to pull or "
+                            "bend a part by a known amount; the reaction force shows the force needed.",
         }
         self.info.setText(texts[kind])
         dims = p.allowed_dims("fixture" if kind in ("fixed", "directions") else kind)
@@ -297,6 +320,11 @@ class FixtureDialog(_ItemDialog):
         comps = "".join(c for c, cb in self.boxes.items() if cb.isChecked())
         name = self.name.text().strip() or (self.old.name if self.old else None)
         fkind = "fixed" if kind in ("fixed", "directions") else kind
+        if kind == "displacement":
+            moved = {c: spin.model_value() for c, spin in self.move_values.items()
+                     if self.move_boxes[c].isChecked()}
+            return self.project.make_fixture(checked[0], checked[1], "".join(moved), name, "displacement",
+                                             values=moved), self.old
         return self.project.make_fixture(checked[0], checked[1], comps, name, fkind,
                                          self.axial.isChecked()), self.old
 
@@ -691,6 +719,10 @@ class CustomMaterialDialog(QtWidgets.QDialog):
         self.rho = UnitSpin(7850, "density", minimum=1e-9, decimals=6 if units.is_us() else 1)
         self.rho.setEnabled(False)
         self.use_rho.toggled.connect(self.rho.setEnabled)
+        self.use_alpha = QtWidgets.QCheckBox("Enter thermal expansion (needed for a temperature change)")
+        self.alpha = UnitSpin(12e-6, "expansion", minimum=1e-9, maximum=1e-3, decimals=9)
+        self.alpha.setEnabled(False)
+        self.use_alpha.toggled.connect(self.alpha.setEnabled)
         form.addRow("Name", self.name)
         form.addRow("Elastic modulus E", self.E)
         form.addRow("Poisson's ratio ν", self.nu)
@@ -699,6 +731,8 @@ class CustomMaterialDialog(QtWidgets.QDialog):
         form.addRow("Shear modulus G", self.G)
         form.addRow(self.use_rho)
         form.addRow("Density ρ", self.rho)
+        form.addRow(self.use_alpha)
+        form.addRow("Expansion α", self.alpha)
         form.addRow("Notes", self.desc)
         self.error = QtWidgets.QLabel()
         self.error.setStyleSheet("color: #c0392b;")
@@ -718,7 +752,8 @@ class CustomMaterialDialog(QtWidgets.QDialog):
                                          yield_strength=self.sy.model_value(),
                                          G=self.G.model_value() if self.use_g.isChecked() else None,
                                          description=self.desc.text().strip() or "custom",
-                                         density=self.rho.model_value() if self.use_rho.isChecked() else None)
+                                         density=self.rho.model_value() if self.use_rho.isChecked() else None,
+                                         alpha=self.alpha.model_value() if self.use_alpha.isChecked() else None)
         except ValueError as exc:
             self.error.setText(str(exc))
             return
@@ -732,7 +767,7 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
 
     assigned = QtCore.Signal(object)
 
-    COLUMNS = ["Material", "E", "ν", "G", "Yield strength", "Density", "Condition"]
+    COLUMNS = ["Material", "E", "ν", "G", "Yield strength", "Density", "α", "Condition"]
 
     def __init__(self, project: Project, parent=None) -> None:
         super().__init__(parent)
@@ -757,7 +792,8 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
         self.table.setAlternatingRowColors(True)
         self.table.doubleClicked.connect(self._assign)
         layout.addWidget(self.table, 1)
-        layout.addWidget(_help("Typical room-temperature values (MatWeb / ASM). G = E / (2(1+ν)); density is used for gravity. "
+        layout.addWidget(_help("Typical room-temperature values (MatWeb / ASM). G = E / (2(1+ν)); density is used for gravity, "
+                               "thermal expansion α for a temperature change. "
                                "Units of the solver: mm, N, MPa. Double-click a row to assign it."))
         buttons = QtWidgets.QHBoxLayout()
         self.new_btn = QtWidgets.QPushButton("New custom material...")
@@ -785,16 +821,18 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
         self.table.setRowCount(len(mats))
         self.table.setHorizontalHeaderLabels(
             [c if c in ("Material", "ν", "Condition") else (f"Density ({units.unit('density')})" if c == "Density"
+                                                           else f"α ({units.unit('expansion')})" if c == "α"
                                                            else f"{c} ({unit})")
              for c in self.COLUMNS])
         for r, m in enumerate(mats):
             v = m.in_units(unit)
             cells = [m.name, _fmt(v["E"]), f"{m.nu:g}", _fmt(v["G"]), _fmt(v["yield_strength"]),
                      (f"{units.to_display(m.density, 'density'):.4g}" if units.is_us() else f"{m.density:,.0f}")
-                     if m.density else "-", m.description]
+                     if m.density else "-",
+                     f"{units.to_display(m.alpha, 'expansion'):.3g}" if m.alpha else "-", m.description]
             for c, text in enumerate(cells):
                 item = QtWidgets.QTableWidgetItem(text)
-                if 1 <= c <= 5:
+                if 1 <= c <= 6:
                     item.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
                 if m is self.project.material:
                     font = item.font()
@@ -941,7 +979,7 @@ class ModelSettingsDialog(QtWidgets.QDialog):
 
 
 class SolveDialog(QtWidgets.QDialog):
-    """Options for the static solve: gravity (rho g body force)."""
+    """Options for the static solve: gravity (rho g body force) and a uniform temperature change."""
 
     DIRECTIONS = [("-Y", (0, -1, 0)), ("+Y", (0, 1, 0)), ("-X", (-1, 0, 0)), ("+X", (1, 0, 0)),
                   ("-Z", (0, 0, -1)), ("+Z", (0, 0, 1))]
@@ -983,9 +1021,26 @@ class SolveDialog(QtWidgets.QDialog):
         for w in (self.direction, self.g):
             w.setEnabled(self.gravity.isChecked())
             self.gravity.toggled.connect(w.setEnabled)
+        alpha = m.alpha if m else None
+        self.thermal = QtWidgets.QCheckBox("Temperature change (thermal expansion, α·ΔT)")
+        self.thermal.setChecked(bool(project.delta_T))
+        self.thermal.setEnabled(alpha is not None or bool(project.delta_T))
+        if alpha is None and m is not None:
+            self.thermal.setToolTip(f"{m.name} has no thermal expansion coefficient")
+        self.delta_T = UnitSpin(project.delta_T or 50.0, "temperature_change", minimum=-2000, maximum=2000,
+                                decimals=3)
+        alpha_text = (f"α = {units.to_display(alpha, 'expansion'):.4g} {units.unit('expansion')}"
+                      if alpha is not None else "the material has no α")
+        self.alpha_label = QtWidgets.QLabel(alpha_text)
+        form.addRow(self.thermal)
+        form.addRow("ΔT (whole part)", self.delta_T)
+        form.addRow("", self.alpha_label)
+        self.delta_T.setEnabled(self.thermal.isChecked())
+        self.thermal.toggled.connect(self.delta_T.setEnabled)
         form.addRow(_help("Static linear-elastic solve: equilibrium (weak form, element by element), "
-                          "strain-displacement, Hooke's law; then equilibrium and compatibility "
-                          "checks. Thermal strain uses ΔT = 0."))
+                          "strain-displacement, Hooke's law with thermal strain α·ΔT; then equilibrium "
+                          "and compatibility checks. A free part only grows with ΔT; supports that stop "
+                          "it growing cause thermal stress."))
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Cancel)
         self.solve_btn = buttons.addButton("Solve", QtWidgets.QDialogButtonBox.AcceptRole)
         self.solve_btn.setDefault(True)
@@ -995,6 +1050,9 @@ class SolveDialog(QtWidgets.QDialog):
 
     def apply(self) -> None:
         self.project.set_gravity(self.gravity.isChecked(), self.direction.currentData(), self.g.model_value())
+        dt = self.delta_T.model_value() if self.thermal.isChecked() else 0.0
+        if dt != self.project.delta_T:
+            self.project.set_temperature_change(dt)
 
 
 class ReportDialog(QtWidgets.QDialog):

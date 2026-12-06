@@ -669,3 +669,54 @@ def test_units_choice_is_remembered(window):
     finally:
         window.set_units("SI")
     assert app_settings.value("units") == "SI" and units.system() == "SI"
+
+
+def test_enforced_displacement_and_temperature_dialogs(window, app, monkeypatch):
+    import fea.gui.main_window as mw
+    from fea.gui.dialogs import SolveDialog
+
+    p = window.project
+    p.new_shape("box", length=100, width=40, height=20)
+    window._after_model_loaded()
+    faces = {e.tag: e.centroid for e in p.entities(2)}
+    for axis in range(3):
+        p.add_fixture(2, [t for t, c in faces.items() if abs(c[axis]) < 1e-6], kind="roller")
+    right = [t for t, c in faces.items() if abs(c[0] - 100) < 1e-6]
+    window.add_fixture()
+    dlg = window._open_dialog
+    dlg.kind.setCurrentIndex(dlg.kind.findData("displacement"))
+    assert dlg.form.isRowVisible(dlg.move_widget) and not dlg.form.isRowVisible(dlg.dirs_widget)
+    dlg.move_boxes["y"].setChecked(False)
+    dlg.move_boxes["z"].setChecked(False)
+    assert not dlg.move_values["y"].isEnabled()
+    dlg.move_values["x"].setValue(0.2)
+    dlg.picker.set_checked(2, right)
+    dlg._submit()
+    app.processEvents()
+    f = p.fixtures[-1]
+    assert f.kind == "displacement" and f.components == "x" and f.values == (0.2,)
+    window.refresh(redraw=True)                                   # draws the motion arrows
+    window.add_fixture(f)                                         # edit: the dialog shows the values
+    dlg = window._open_dialog
+    assert dlg.kind.currentData() == "displacement" and dlg.move_values["x"].model_value() == 0.2
+    assert not dlg.move_boxes["y"].isChecked()
+    dlg.close()
+
+    p.set_material(get_material("A36"))
+    sd = SolveDialog(p, window)
+    assert sd.thermal.isEnabled() and "α = 1.17e-05" in sd.alpha_label.text()
+    sd.thermal.setChecked(True)
+    sd.delta_T.setValue(30)
+    sd.apply()
+    assert p.delta_T == 30.0
+    window.refresh()
+    assert any("Temperature change" in window.tree.topLevelItem(i).child(j).text(0)
+               for i in range(window.tree.topLevelItemCount())
+               for j in range(window.tree.topLevelItem(i).childCount()))
+    monkeypatch.setattr(mw.SolveDialog, "exec", lambda self: True)
+    p.generate_mesh(MeshSettings(size=15, order=2))           # (linear elements would ask first)
+    window.solve()
+    m = p.material
+    assert p.result is not None
+    sx = p.result.field("Stress XX")
+    np.testing.assert_allclose(sx, m.E * (0.2 / 100 - m.alpha * 30.0), rtol=1e-7)

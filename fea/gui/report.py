@@ -88,7 +88,9 @@ def build_html(project, *, image: str | None = None, image_caption: str = "") ->
                 ["Elastic modulus E", units.fmt(m.E, "stress", 6)], ["Poisson's ratio ν", f"{m.nu:g}"],
                 ["Shear modulus G", units.fmt(m.G, "stress", 6)],
                 ["Yield strength", units.fmt(m.yield_strength, "stress", 6)],
-                ["Density", units.fmt(m.density, "density", 5) if m.density else "-"]]
+                ["Density", units.fmt(m.density, "density", 5) if m.density else "-"],
+                ["Thermal expansion α", f"{units.to_display(m.alpha, 'expansion'):.4g} {units.unit('expansion')}"
+                 if m.alpha else "-"]]
         parts.append(_table(["Property", "Value"], rows))
 
     # ---- supports, loads, split lines
@@ -99,6 +101,10 @@ def build_html(project, *, image: str | None = None, image_caption: str = "") ->
         g = p.gravity_vector()
         rows.append(["Gravity", "Body force", f"{units.fmt(p.gravity_magnitude, 'acceleration', 5)} along "
                                               f"({', '.join(f'{v / p.gravity_magnitude:.3g}' for v in g)})"])
+    if p.delta_T:
+        a = p.material.alpha if p.material is not None else None
+        rows.append(["Temperature change", "Thermal", f"ΔT = {units.fmt(p.delta_T, 'temperature_change', 5)}"
+                     + (f", α = {units.to_display(a, 'expansion'):.4g} {units.unit('expansion')}" if a else "")])
     rows += [[s.name, "Split line", s.describe()] for s in p.split_lines]
     parts.append(_table(["Name", "Kind", "Definition"], rows) if rows else "<p>None.</p>")
 

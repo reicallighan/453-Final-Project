@@ -43,7 +43,7 @@ def _material_dict(m: Material | None) -> dict | None:
     if m is None:
         return None
     return {"name": m.name, "E": m.E, "nu": m.nu, "yield_strength": m.yield_strength, "G": m.G,
-            "description": m.description, "density": m.density}
+            "description": m.description, "density": m.density, "alpha": m.alpha}
 
 
 def _material(d: dict | None) -> Material | None:
@@ -54,7 +54,8 @@ def _material(d: dict | None) -> Material | None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")              # G mismatch was already reported when created
         return Material(d["name"], E=d["E"], nu=d["nu"], yield_strength=d["yield_strength"], G=d.get("G"),
-                        description=d.get("description", ""), density=d.get("density"))
+                        description=d.get("description", ""), density=d.get("density"),
+                        alpha=d.get("alpha"))
 
 
 def _tuple(v):
@@ -125,6 +126,7 @@ def save(project: Project, path: str | os.PathLike) -> Path:
         "mesh_settings": {"size": s.size, "order": s.order, "quads": s.quads},
         "gravity": {"on": project.gravity_on, "direction": project.gravity_direction,
                     "magnitude": project.gravity_magnitude},
+        "delta_T": project.delta_T,
         "counter": dict(project._counter),
         "split_lines": [asdict(x) for x in project.split_lines],
         "fixtures": [_anchored(x, snap) for x in project.fixtures],
@@ -200,6 +202,7 @@ def load(project: Project, path: str | os.PathLike) -> None:
         project.gravity_on = bool(g.get("on", False))
         project.gravity_direction = _tuple(g.get("direction"))
         project.gravity_magnitude = float(g.get("magnitude", 9.80665))
+        project.delta_T = float(data.get("delta_T", 0.0))
         project._counter.update({k: int(v) for k, v in data.get("counter", {}).items()})
 
         splits = [SplitLine(**{k: _tuple(v) for k, v in d.items()}) for d in data.get("split_lines", [])]

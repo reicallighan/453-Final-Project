@@ -31,6 +31,8 @@ _TABLE = {
     "density": ("kg/m³", "lb/in³", 1.0 / 27679.9047102),
     "acceleration": ("m/s²", "ft/s²", 1.0 / 0.3048),
     "energy": ("N·mm", "lbf·in", 1.0 / (4.4482216152605 * 25.4)),
+    "temperature_change": ("°C", "°F", 1.8),        # a change: 1 K = 1 °C = 1.8 °F
+    "expansion": ("1/°C", "1/°F", 1.0 / 1.8),       # thermal expansion coefficient
     "none": ("", "", 1.0),
 }
 QUANTITIES = tuple(_TABLE)

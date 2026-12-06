@@ -457,6 +457,12 @@ class MainWindow(QtWidgets.QMainWindow):
         ld = section(f"Loads ({len(p.loads)})", _icon_from_text("L", COLOR_LOAD))
         for item in p.loads:
             child(ld, f"{item.name}: {item.describe()}", ("load", item), "Double-click to edit, Delete to remove")
+        if p.gravity_on:
+            child(ld, f"Gravity {units.fmt(p.gravity_magnitude, 'acceleration', 4)}", ("options", None),
+                  "Set in the Solve dialog (double-click)")
+        if p.delta_T:
+            child(ld, f"Temperature change ΔT = {units.fmt(p.delta_T, 'temperature_change', 4)}", ("options", None),
+                  "Set in the Solve dialog (double-click)")
         ms = section("Mesh", _icon_from_text("#", "#008a17"))
         s = p.mesh_settings
         size = units.fmt(s.size, "length", 6) if s.size else \
@@ -1042,7 +1048,7 @@ class MainWindow(QtWidgets.QMainWindow):
             missing.append("assign a material")
         if not p.fixtures:
             missing.append("add at least one fixture")
-        if not p.loads and not p.gravity_on:
+        if not p.has_loading:
             missing.append("add a load")
         if missing:
             QtWidgets.QMessageBox.information(self, "Mesh convergence", "Before the study, " + " and ".join(missing) + ".")
@@ -1321,6 +1327,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.mesh()
         elif kind == "settings":
             self.model_settings()
+        elif kind == "options":
+            self.solve()
         elif kind == "results":
             if obj and self.project.result_is_current:
                 self.showing_results = True

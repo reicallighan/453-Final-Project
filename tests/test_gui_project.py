@@ -948,3 +948,88 @@ def test_stl_units(project, tmp_path):
         assert other.stl_unit == "in" and np.allclose(other.bounding_box()[1], [1270, 508, 254])
     finally:
         other.close()
+
+
+# ---------------------------------------------------------------------------- enforced displacement, thermal
+def _box_on_symmetry_rollers(project):
+    project.new_shape("box", length=100, width=40, height=20)
+    for axis in range(3):
+        project.add_fixture(2, faces_at(project, axis, 0.0), kind="roller")
+    project.set_material(get_material("A36"))
+
+
+def test_enforced_displacement_pulls_a_bar(project):
+    _box_on_symmetry_rollers(project)
+    end = faces_at(project, 0, 100.0)
+    f = project.add_fixture(2, end, "x", kind="displacement", values={"x": 0.1})
+    assert f.components == "x" and f.values == (0.1,) and f.is_moving
+    assert f.describe() == "Displacement X = 0.1 mm on face " + str(end[0])
+    assert project.has_loading and not project.loads
+    assert not [m for lvl, m in project.issues() if m == "No loads"]
+    project.generate_mesh(MeshSettings(size=10, order=1))
+    r = project.solve()
+    E, A = project.material.E, 40 * 20
+    np.testing.assert_allclose(r.mesh.nodes[:, 0] * 0.001, r.displacement[:, 0], atol=1e-12)
+    np.testing.assert_allclose(r.field("Stress XX"), E * 0.001, rtol=1e-9)
+    pulled = r.reactions[r.mesh.group_nodes("fea_fixture_3")].sum(axis=0)
+    assert pulled[0] == pytest.approx(E * 0.001 * A, rel=1e-9)       # force needed to pull it 0.1 mm
+
+
+def test_enforced_displacement_checks(project):
+    project.new_shape("rectangle", width=100, height=20)
+    left = edges_at(project, x=0.0)
+    with pytest.raises(ValueError, match="at least one direction"):
+        project.make_fixture(1, left, "", kind="displacement", values=())
+    with pytest.raises(ValueError, match="2D model has no z"):
+        project.make_fixture(1, left, "z", kind="displacement", values={"z": 1.0})
+    with pytest.raises(ValueError, match="give the displacement"):
+        project.make_fixture(1, left, "x", kind="displacement")
+    f = project.make_fixture(1, left, "xy", kind="displacement", values=(0.0, -0.5))
+    assert f.values == (0.0, -0.5) and f.describe().startswith("Displacement X = 0 mm, Y = -0.5 mm")
+    held = project.make_fixture(1, left, "xy", kind="displacement", values=(0.0, 0.0))
+    assert not held.is_moving
+
+
+def test_temperature_change_in_a_constrained_bar(project):
+    _box_on_symmetry_rollers(project)
+    project.add_fixture(2, faces_at(project, 0, 100.0), kind="roller")    # cannot grow in x
+    assert not project.has_loading
+    project.generate_mesh(MeshSettings(size=10, order=1))
+    with pytest.raises(ValueError, match="add a load"):
+        project.solve()
+    project.set_temperature_change(50.0)
+    assert project.has_loading and project.undo_text() == "temperature change"
+    r = project.solve()
+    m = project.material
+    sigma = -m.E * m.alpha * 50.0                                   # = -117 MPa
+    np.testing.assert_allclose(r.field("Stress XX"), sigma, rtol=1e-8)
+    np.testing.assert_allclose(r.field("Stress YY"), 0.0, atol=1e-8 * abs(sigma))
+    # free to grow sideways: y and z expand by alpha dT
+    top = np.abs(r.mesh.nodes[:, 2] - 20) < 1e-9
+    np.testing.assert_allclose(r.displacement[top, 2], 20 * (1 + m.nu) * m.alpha * 50.0, rtol=1e-8)
+    project.undo()
+    assert project.delta_T == 0.0
+
+
+def test_temperature_change_needs_alpha_and_is_saved(project, tmp_path):
+    from fea.materials import Material
+
+    _box_on_symmetry_rollers(project)
+    project.set_temperature_change(-20.0)
+    project.add_fixture(2, faces_at(project, 0, 100.0), "x", kind="displacement", values=(0.05,))
+    path = project.save_project(tmp_path / "thermal.feaproj")
+    other = Project()
+    try:
+        other.open(path)
+        assert other.delta_T == -20.0
+        assert other.material.alpha == project.material.alpha
+        assert other.fixtures[-1] == project.fixtures[-1]
+    finally:
+        other.close()
+    project.set_material(Material("no alpha", E=1e5, nu=0.3, yield_strength=100))
+    assert any("no thermal expansion" in m for _, m in project.issues())
+    project.generate_mesh(MeshSettings(size=20, order=1))
+    with pytest.raises(ValueError, match="no thermal expansion"):
+        project.solve()
+    with pytest.raises(ValueError, match="2000"):
+        project.set_temperature_change(5000)
