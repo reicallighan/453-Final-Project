@@ -347,7 +347,15 @@ class MainWindow(QtWidgets.QMainWindow):
         row.addWidget(report)
         form.addRow("Show", self.field_combo)
         form.addRow("Colors", self.colors_combo)
-        form.addRow(self.deformed, self.scale_spin)
+        scale_row = QtWidgets.QHBoxLayout()
+        scale_row.addWidget(self.scale_spin, 1)
+        self.anim_btn = QtWidgets.QPushButton("Animate")
+        self.anim_btn.setCheckable(True)
+        self.anim_btn.setIcon(self.style().standardIcon(QtWidgets.QStyle.SP_MediaPlay))
+        self.anim_btn.setToolTip("Swing between the undeformed and the deformed shape")
+        self.anim_btn.toggled.connect(self._animate_toggled)
+        scale_row.addWidget(self.anim_btn)
+        form.addRow(self.deformed, scale_row)
         form.addRow(self.edges_box, self.minmax_box)
         form.addRow(sec_top)
         form.addRow(sec_row)
@@ -394,6 +402,8 @@ class MainWindow(QtWidgets.QMainWindow):
             w.setEnabled(three_d and self.section_box.isChecked())
         if not self.showing_results and self.probe_btn.isChecked():
             self.probe_btn.setChecked(False)
+        if self.anim_btn.isChecked() and not (self.showing_results and self.viewer.can_animate):
+            self.anim_btn.setChecked(False)
         self._fill_tree()
         self._fill_checks()
         name = p.project_path.name if p.project_path is not None else p.name
@@ -1124,7 +1134,22 @@ class MainWindow(QtWidgets.QMainWindow):
                                 scale=self._scale, edges=self.edges_box.isChecked(),
                                 colors=self.colors_combo.currentData(), minmax=self.minmax_box.isChecked(),
                                 section=self.section())
+        self.anim_btn.setEnabled(self.viewer.can_animate)
+        if self.anim_btn.isChecked() and not self.viewer.can_animate:
+            self.anim_btn.setChecked(False)
         self._fill_probes()
+
+    def _animate_toggled(self, on: bool) -> None:
+        if on:
+            if not self.viewer.start_animation():
+                self.anim_btn.setChecked(False)
+                return
+            self.anim_btn.setText("Stop")
+            self.anim_btn.setIcon(self.style().standardIcon(QtWidgets.QStyle.SP_MediaStop))
+        else:
+            self.viewer.stop_animation()
+            self.anim_btn.setText("Animate")
+            self.anim_btn.setIcon(self.style().standardIcon(QtWidgets.QStyle.SP_MediaPlay))
 
     def section(self) -> tuple[int, float, bool] | None:
         """(axis, position mm, flip) of the section cut, or None (off / 2D)."""

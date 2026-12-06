@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+import time
+
 import numpy as np
 from . import vtk_guard
 
@@ -169,6 +172,12 @@ class ModelViewer(QtWidgets.QWidget):
         self._result_points = None
         self._result_values = None
         self._result_unit = ""
+        # animation of the deformation: (dataset, undeformed points, full deformation) of the result
+        self._anim = None
+        self._anim_clock = 0.0
+        self._anim_timer = QtCore.QTimer(self)
+        self._anim_timer.setInterval(40)
+        self._anim_timer.timeout.connect(self._anim_step)
         self._minmax_actors: list = []
         self.selection: tuple[int, list[int]] = (2, [])
         self._actors: dict[int, object] = {}
@@ -618,6 +627,7 @@ class ModelViewer(QtWidgets.QWidget):
                                   position="lower_left", font_size=9, color="#30343b", name="section_text")
         else:
             shown.point_data["value"] = values
+            shown.point_data["shift"] = shift
         self.plotter.add_mesh(shown, scalars="value", cmap=cmap, clim=clim, show_edges=edges,
                               edge_color="#5a5f66", line_width=0.4, name="result",
                               nan_color="#bbbbbb", interpolate_before_map=True,
@@ -643,10 +653,71 @@ class ModelViewer(QtWidgets.QWidget):
         label = (f"Deformation x{scale:.3g}" if deformed else "Undeformed shape") + \
                 f"   |   max |u| = {units.fmt(umax, 'length')}"
         self.plotter.add_text(label, position="lower_right", font_size=9, color="#30343b", name="deform")
+        self._anim = None
+        if deformed and scale > 0 and umax > 0:
+            ds = self.plotter.actors["result"].mapper.dataset
+            sh = np.array(ds.point_data["shift"])
+            self._anim = (ds, np.array(ds.points) - sh, sh)
+        if self.animating:
+            if self._anim is None:
+                self.stop_animation()
+            else:
+                self._set_label_visibility(False)
+                self._anim_step()
         if reset_camera:
             self.reset_view()
         self.plotter.render()
         return scale
+
+    # ------------------------------------------------------------------ animation
+    ANIMATION_PERIOD = 2.0           # seconds for undeformed -> deformed -> undeformed
+
+    @property
+    def can_animate(self) -> bool:
+        return self._anim is not None
+
+    @property
+    def animating(self) -> bool:
+        return self._anim_timer.isActive()
+
+    def start_animation(self) -> bool:
+        """Swing the shown result between the undeformed and the deformed shape. False if the
+        result is not shown deformed."""
+        if self._anim is None:
+            return False
+        self._anim_clock = time.monotonic()
+        self._set_label_visibility(False)        # labels sit at the fully deformed points
+        self._anim_timer.start()
+        return True
+
+    def stop_animation(self) -> None:
+        self._anim_timer.stop()
+        if self._anim is not None:
+            self.set_deformation_fraction(1.0)
+        self._set_label_visibility(True)
+
+    def set_deformation_fraction(self, f: float) -> None:
+        """Show ``f`` (0..1) of the current deformation scale."""
+        if self._anim is None:
+            return
+        ds, base, shift = self._anim
+        ds.points = base + float(f) * shift
+        self.plotter.render()
+
+    def _anim_step(self) -> None:
+        t = (time.monotonic() - self._anim_clock) / self.ANIMATION_PERIOD
+        self.set_deformation_fraction(0.5 - 0.5 * math.cos(2 * math.pi * t))
+
+    def _set_label_visibility(self, on: bool) -> None:
+        for name in ("minmax-labels", "minmax-points", "probes-labels", "probes-points"):
+            actor = self.plotter.actors.get(name)
+            if actor is not None:
+                actor.SetVisibility(on)
+        for actor in self._minmax_actors:
+            try:
+                actor.SetVisibility(on)
+            except AttributeError:
+                pass
 
     def _show_minmax(self, pts, used, values, field: str, unit: str) -> None:
         """Mark where the shown field is largest and smallest (on the visible surface)."""

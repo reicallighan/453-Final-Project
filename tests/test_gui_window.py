@@ -741,3 +741,37 @@ def test_bearing_load_dialog(window, app):
     assert ld.kind == "bearing" and ld.magnitude == 1500 and ld.direction == (1.0, 0.0, 0.0)
     window.refresh(redraw=True)                     # draws arrows on the loaded half of the hole
     app.processEvents()
+
+
+def test_animate_deformation(window, app):
+    _solved_box(window)
+    window._show_results()
+    v = window.viewer
+    assert window.anim_btn.isEnabled() and v.can_animate
+    ds = v.plotter.actors["result"].mapper.dataset
+    full = np.array(ds.points)
+    window.anim_btn.setChecked(True)
+    assert v.animating and window.anim_btn.text() == "Stop"
+    assert not v.plotter.actors["minmax-labels"].GetVisibility()
+    v.set_deformation_fraction(0.0)
+    _, base, shift = v._anim
+    np.testing.assert_allclose(np.array(ds.points), base)
+    v.set_deformation_fraction(0.5)
+    np.testing.assert_allclose(np.array(ds.points), base + 0.5 * shift)
+    window.field_combo.setCurrentText("Displacement magnitude")   # redraw keeps animating
+    assert v.animating and v.plotter.actors["result"].mapper.dataset is v._anim[0]
+    window.anim_btn.setChecked(False)
+    assert not v.animating and v.plotter.actors["minmax-labels"].GetVisibility()
+    np.testing.assert_allclose(np.array(v._anim[0].points), full, atol=1e-9)
+    window.section_box.setChecked(True)                             # a section view animates too
+    window._show_results()
+    assert v.can_animate and v._anim[0].n_points < len(full)
+    v.set_deformation_fraction(0.0)
+    window.section_box.setChecked(False)
+    window._show_results()
+    window.deformed.setChecked(False)                               # nothing to animate
+    assert not window.anim_btn.isEnabled()
+    window.deformed.setChecked(True)
+    window.anim_btn.setChecked(True)
+    window.show_model_view()
+    assert not window.anim_btn.isChecked() and not v.animating
