@@ -190,6 +190,9 @@ class Load:
     faces / edges / points as forces with zero resultant about their centroid.
     ``location`` (force only): apply the force at the mesh node nearest to this point
     (any point on the part) instead of on entities.
+    kind "bearing": force (N) of a pin or bolt pushing on a round hole along ``direction``
+    (perpendicular to the hole axis), spread as a pressure p0 cos(theta) over the half of the hole
+    facing the load (zero on the other half), scaled so the resultant is exactly the force.
     """
 
     name: str
@@ -220,12 +223,12 @@ class Load:
     @property
     def quantity(self) -> str:
         """Kind of number the magnitude is (for unit conversion): force, moment or stress."""
-        return {"force": "force", "moment": "moment"}.get(self.kind, "stress")
+        return {"force": "force", "bearing": "force", "moment": "moment"}.get(self.kind, "stress")
 
     @property
     def unit(self) -> str:
         """Unit of the magnitude in the model (N, N·mm or MPa)."""
-        return {"force": "N", "moment": "N·mm"}.get(self.kind, "MPa")
+        return {"force": "N", "bearing": "N", "moment": "N·mm"}.get(self.kind, "MPa")
 
     def describe(self) -> str:
         """Text for the sidebar, in the current display units."""
@@ -238,6 +241,8 @@ class Load:
             return f"Moment {mag} about {_direction_text(self.direction)} on {where}"
         if self.kind == "pressure":
             return f"Pressure {mag} on {where}"
+        if self.kind == "bearing":
+            return f"Bearing load {mag} {_direction_text(self.direction)} on hole {where}"
         text = f"{self.kind.capitalize()} {mag} {_direction_text(self.direction)}"
         if self.per_item and len(self.tags) > 1:
             text += f" per item (total {units.fmt(self.total_magnitude, 'force', 6)})"
@@ -745,7 +750,7 @@ class Project:
         boundary = self.model_dim - 1
         if what in ("fixture", "displacement"):
             return list(range(0, self.model_dim))
-        if what in ("roller", "hinge", "split"):
+        if what in ("roller", "hinge", "split", "bearing"):
             return [boundary]
         if what == "control":
             return list(range(0, self.model_dim))
@@ -847,8 +852,10 @@ class Project:
                   direction=None, name: str | None = None, distribution: str = "total",
                   location=None) -> Load:
         kind = kind.lower()
-        if kind not in ("force", "pressure", "traction", "moment"):
+        if kind not in ("force", "pressure", "traction", "moment", "bearing"):
             raise ValueError(f"unknown load type {kind!r}")
+        if kind == "bearing" and location is not None:
+            raise ValueError("a bearing load acts on a round hole, not at a point")
         if location is not None:
             if kind != "force":
                 raise ValueError("only a force can be applied at a point location")
@@ -868,6 +875,17 @@ class Project:
             distribution = "total"
         tags = self._check_entities(dim, tags, self.allowed_dims(kind), f"{kind} load")
         magnitude, direction = self._load_direction(kind, magnitude, direction)
+        if kind == "bearing":
+            try:
+                axis, _, _ = self.hinge_geometry(dim, tags)
+            except ValueError:
+                raise ValueError("a bearing load needs a round hole: select the cylindrical inside face(s) "
+                                 "of a hole (2D: its circular edge)") from None
+            d = np.asarray(direction) - (np.asarray(direction) @ axis) * axis
+            if np.linalg.norm(d) < 1e-6:
+                raise ValueError("a bearing load acts across the hole: its direction must not be along the "
+                                 "hole axis")
+            direction = tuple(float(x) for x in d / np.linalg.norm(d))
         return Load(name or self._next_name("load", "Load"), kind, dim, tags, magnitude, direction,
                     distribution)
 
@@ -903,7 +921,7 @@ class Project:
             if not np.isfinite(n) or n == 0:
                 raise ValueError("the load direction must be a non-zero vector")
             direction = tuple(float(x) for x in d / n)
-            if kind in ("force", "moment") and magnitude < 0:
+            if kind in ("force", "moment", "bearing") and magnitude < 0:
                 magnitude, direction = -magnitude, tuple(-x for x in direction)
         return magnitude, direction
 
@@ -1756,6 +1774,8 @@ class Project:
                 lc.moment(group, vec[2] if self.ndim == 2 else vec)
             elif ld.kind == "pressure":
                 lc.distributed_load(group, pressure=ld.magnitude)
+            elif ld.kind == "bearing":
+                lc.distributed_load(group, pressure=self._bearing_pressure(ld, group))
             elif ld.kind == "traction":
                 lc.distributed_load(group, traction=ld.vector(self.ndim))
             elif ld.dim == 0:
@@ -1769,6 +1789,25 @@ class Project:
             else:
                 lc.distributed_load(group, total_force=ld.vector(self.ndim))
         return lc
+
+    def _bearing_pressure(self, ld: Load, group: str):
+        """Pressure p(x) = p0 max(0, cos theta) on a hole (theta from the load direction), with p0
+        found numerically so the consistent nodal forces add up to exactly the bearing force."""
+        axis, center, _ = self.hinge_geometry(ld.dim, ld.tags)
+        d = np.asarray(ld.direction, dtype=float)
+
+        def shape(x):
+            rel = np.asarray(x, dtype=float) - center
+            rel = rel - np.outer(rel @ axis, axis)
+            r = np.linalg.norm(rel, axis=1)
+            return np.maximum(0.0, (rel @ d) / np.maximum(r, 1e-300))
+
+        probe = LoadCase(self.mesh, thickness=self.thickness if self.ndim == 2 else 1.0)
+        along = float(probe.distributed_load(group, pressure=shape).resultant[: self.ndim] @ d[: self.ndim])
+        if not along > 0:
+            raise ValueError(f"{ld.name}: no part of the selected hole faces the load direction")
+        p0 = ld.magnitude / along
+        return lambda x: p0 * shape(x)
 
     def has_linear_elements(self) -> bool:
         """True if the analysis mesh uses first-order (linear) elements."""

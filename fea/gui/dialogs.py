@@ -342,7 +342,7 @@ class LoadDialog(_ItemDialog):
     DIRECTIONS = [("+X", (1, 0, 0)), ("-X", (-1, 0, 0)), ("+Y", (0, 1, 0)), ("-Y", (0, -1, 0)),
                   ("+Z", (0, 0, 1)), ("-Z", (0, 0, -1)), ("Custom vector", None)]
     KINDS = [("Force", "force"), ("Pressure", "pressure"), ("Traction (force per area)", "traction"),
-             ("Moment", "moment")]
+             ("Moment", "moment"), ("Bearing load (pin / bolt in a hole)", "bearing")]
 
     def __init__(self, project: Project, load: Load | None = None, selection=None, parent=None) -> None:
         super().__init__(project, "Edit load" if load else "Add load", parent)
@@ -462,7 +462,7 @@ class LoadDialog(_ItemDialog):
         self.direction.setCurrentIndex(idx)
         self.direction.blockSignals(False)
         self._update_custom_row()
-        self.magnitude.set_quantity({"force": "force", "moment": "moment"}.get(kind, "stress"))
+        self.magnitude.set_quantity({"force": "force", "bearing": "force", "moment": "moment"}.get(kind, "stress"))
         boundary = DIM_NAMES[self.project.model_dim - 1].lower() + "s"
         texts = {
             "force": f"Force in {units.unit('force')}. 'Total': spread uniformly over the selected {boundary} "
@@ -476,6 +476,9 @@ class LoadDialog(_ItemDialog):
             "moment": "Moment (torque) about the chosen axis, right-hand rule, acting about the centre of "
                       "the selected faces / edges / points. It is applied as balanced forces (no net "
                       "force), so it twists or bends the part without pushing it.",
+            "bearing": f"Bearing load: a pin or bolt pushing on a round hole. Select the inside of the hole "
+                       f"({boundary}); the force acts across the hole and is spread over the half facing "
+                       "the load as a cosine pressure (largest in line with the force, zero at the sides).",
         }
         self.info.setText(texts[kind])
         dims = self.project.allowed_dims(kind)

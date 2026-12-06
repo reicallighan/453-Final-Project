@@ -524,6 +524,25 @@ class ModelViewer(QtWidgets.QWidget):
                 actors.append(self.plotter.add_mesh(pv.merge(arrows), color=COLOR_LOAD, pickable=False,
                                                     reset_camera=False))
             return actors
+        if ld.kind == "bearing":                # arrows on the loaded half, sized by cos(theta)
+            try:
+                axis, center, radius = self.project.hinge_geometry(ld.dim, ld.tags)
+            except ValueError:
+                return actors
+            pts, _, _ = self._sample(ld.dim, ld.tags, max_points=48)
+            rel = pts - center
+            rel -= np.outer(rel @ axis, axis)
+            radial = rel / np.maximum(np.linalg.norm(rel, axis=1, keepdims=True), 1e-300)
+            c = radial @ np.asarray(ld.direction, dtype=float)
+            keep = c > 0.15
+            if not keep.any():
+                return actors
+            arrows = [pv.Arrow(start=p - v * length * w, direction=v, scale=length * w, tip_length=0.3,
+                               tip_radius=0.12, shaft_radius=0.04)
+                      for p, v, w in zip(pts[keep], radial[keep], np.clip(c[keep], 0.3, 1.0))]
+            actors.append(self.plotter.add_mesh(pv.merge(arrows), color=COLOR_LOAD, pickable=False,
+                                                reset_camera=False))
+            return actors
         if ld.kind == "pressure":
             pts, dirs = self.project.inward_directions(pts, nrm, ld.dim, ent)
             dirs = dirs * np.sign(ld.magnitude)

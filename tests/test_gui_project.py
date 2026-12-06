@@ -1033,3 +1033,54 @@ def test_temperature_change_needs_alpha_and_is_saved(project, tmp_path):
         project.solve()
     with pytest.raises(ValueError, match="2000"):
         project.set_temperature_change(5000)
+
+
+# ---------------------------------------------------------------------------- bearing load
+def test_bearing_load_on_a_hole_2d(project):
+    project.new_shape("plate_with_hole")                     # 100 x 50, hole r = 10 at (50, 25)
+    hole = edges_at(project, centre=(50.0, 25.0))
+    with pytest.raises(ValueError, match="round hole"):
+        project.make_load("bearing", 1, edges_at(project, x=100.0), 1000, (1, 0, 0))
+    ld = project.add_load("bearing", 1, hole, -2000, (-1, 0, 0))     # = 2000 N along +X
+    assert ld.magnitude == 2000 and ld.direction == (1.0, 0.0, 0.0)
+    assert ld.describe() == f"Bearing load 2000 N +X on hole edge {hole[0]}"
+    project.add_fixture(1, edges_at(project, x=100.0))
+    project.set_material(get_material("A36"))
+    project.thickness = 5.0
+    project.generate_mesh(MeshSettings(size=3))
+    lc = project.build_load_case()
+    f = lc.nodal_forces()
+    np.testing.assert_allclose(f.sum(axis=0), [2000.0, 0.0], atol=1e-8)
+    x = lc.mesh.nodes
+    loaded = np.abs(f).sum(axis=1) > 1e-9
+    assert np.all(x[loaded, 0] >= 50 - 3.0)                  # only the half facing +X (and elements reaching past 90°)
+    assert np.all(f[loaded, 0] >= -1e-3 * 2000)              # (quadratic consistent loads: tiny negatives)
+    # cos distribution: the largest nodal force is next to the hole's +X point
+    peak = np.argmax(np.linalg.norm(f, axis=1))
+    assert np.linalg.norm(x[peak, :2] - [60.0, 25.0]) < 3.0     # (within one element)
+    r = project.solve()
+    np.testing.assert_allclose(r.reactions.sum(axis=0), [-2000.0, 0.0], atol=1e-6)
+
+
+def test_bearing_load_3d_direction_across_the_axis(project, tmp_path):
+    import gmsh
+
+    project.new_shape("box", length=60, width=40, height=10)
+    gmsh.model.occ.cut([(3, 1)], [(3, gmsh.model.occ.addCylinder(30, 20, -1, 0, 0, 12, 6))])
+    gmsh.model.occ.synchronize()
+    path = tmp_path / "plate_hole.brep"
+    gmsh.write(str(path))
+    project.open(path)
+    hole = [e.tag for e in project.entities(2)
+            if np.allclose(e.centroid[:2], (30, 20), atol=1e-3) and abs(e.measure - 2 * np.pi * 6 * 10) < 1]
+    assert hole
+    with pytest.raises(ValueError, match="not be along"):
+        project.make_load("bearing", 2, hole, 500, (0, 0, 1))
+    ld = project.add_load("bearing", 2, hole, 500, (0, 1, 1))          # the axial part is dropped
+    np.testing.assert_allclose(ld.direction, (0, 1, 0), atol=1e-6)
+    project.add_fixture(2, faces_at(project, 1, 40.0))
+    project.set_material(get_material("6061"))
+    project.generate_mesh(MeshSettings(size=4))
+    f = project.build_load_case().nodal_forces()
+    np.testing.assert_allclose(f.sum(axis=0)[1], 500.0, rtol=1e-12)
+    np.testing.assert_allclose(f.sum(axis=0), [0.0, 500.0, 0.0], atol=1e-4 * 500)   # mesh asymmetry

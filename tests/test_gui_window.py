@@ -720,3 +720,24 @@ def test_enforced_displacement_and_temperature_dialogs(window, app, monkeypatch)
     assert p.result is not None
     sx = p.result.field("Stress XX")
     np.testing.assert_allclose(sx, m.E * (0.2 / 100 - m.alpha * 30.0), rtol=1e-7)
+
+
+def test_bearing_load_dialog(window, app):
+    p = window.project
+    p.new_shape("plate_with_hole")
+    window._after_model_loaded()
+    hole = [e.tag for e in p.entities(1) if np.allclose(e.centroid[:2], (50, 25))]
+    window.add_load()
+    dlg = window._open_dialog
+    dlg.kind.setCurrentIndex(dlg.kind.findData("bearing"))
+    assert dlg.picker.dims == [1] and dlg.magnitude.quantity == "force"
+    assert not dlg.form.isRowVisible(dlg.where) and "cosine" in dlg.info.text()
+    dlg.picker.set_checked(1, hole)
+    dlg.direction.setCurrentIndex(dlg.direction.findText("+X"))
+    dlg.magnitude.setValue(1500)
+    dlg._submit()
+    app.processEvents()
+    ld = p.loads[-1]
+    assert ld.kind == "bearing" and ld.magnitude == 1500 and ld.direction == (1.0, 0.0, 0.0)
+    window.refresh(redraw=True)                     # draws arrows on the loaded half of the hole
+    app.processEvents()
