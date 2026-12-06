@@ -1084,3 +1084,103 @@ def test_bearing_load_3d_direction_across_the_axis(project, tmp_path):
     f = project.build_load_case().nodal_forces()
     np.testing.assert_allclose(f.sum(axis=0)[1], 500.0, rtol=1e-12)
     np.testing.assert_allclose(f.sum(axis=0), [0.0, 500.0, 0.0], atol=1e-4 * 500)   # mesh asymmetry
+
+
+# ---------------------------------------------------------------------------- mesh and results in projects
+def test_save_mesh_and_results_in_project(project, tmp_path):
+    import zipfile
+
+    project.new_shape("plate_with_hole")
+    top = edges_at(project, y=50.0)
+    project.add_split_line("plane", 1, top, (30, 0, 0), (1, 0, 0))     # renumbers the corner points
+    project.add_fixture(1, edges_at(project, x=0.0))
+    project.add_load("force", 1, edges_at(project, x=100.0), 100, (1, 0, 0))
+    project.set_material(get_material("A36"))
+    project.generate_mesh(MeshSettings(size=2.5))
+    r1 = project.solve()
+    plain = project.save_project(tmp_path / "plain.feaproj")
+    full = project.save_project(tmp_path / "full.feaproj", include_results=True)
+    assert "mesh.npz" not in zipfile.ZipFile(plain).namelist()
+    assert "mesh.npz" in zipfile.ZipFile(full).namelist()
+    other = Project()
+    try:
+        other.open(plain)
+        assert other.mesh is None and not other.result_is_current
+        other.open(full)
+        assert other.geometry_note == "" and other.mesh_is_current and other.result_is_current
+        assert not other.is_modified and not other.can_undo
+        np.testing.assert_array_equal(other.mesh.nodes, r1.mesh.nodes)
+        np.testing.assert_allclose(other.result.displacement, r1.displacement, atol=1e-14)
+        # every edge got its own nodes back: the fixture holds the same nodes
+        assert set(other.mesh.group_nodes("fea_fixture_0")) == set(r1.mesh.group_nodes("fea_fixture_0"))
+        assert [len(other._gmsh.model.getEntities(d)) for d in range(3)] == [6, 6, 1]
+    finally:
+        other.close()
+
+
+def test_save_mesh_of_a_3d_part_and_a_mesh_file(project, tmp_path):
+    import gmsh
+
+    project.new_shape("box", length=60, width=20, height=10)
+    project.add_fixture(2, faces_at(project, 0, 0.0))
+    project.add_load("force", 2, faces_at(project, 0, 60.0), 500, (0, 0, -1))
+    project.set_material(get_material("6061"))
+    project.add_mesh_control(2, faces_at(project, 0, 0.0), 1.5)
+    project.generate_mesh(MeshSettings(size=5))
+    r1 = project.solve()
+    path = project.save_project(tmp_path / "box.feaproj", include_results=True)
+    gmsh.option.setNumber("Mesh.SaveAll", 1)
+    gmsh.write(str(tmp_path / "box.msh"))
+    gmsh.option.setNumber("Mesh.SaveAll", 0)
+    other = Project()
+    try:
+        other.open(path)
+        assert other.result_is_current and other.mesh.n_nodes == r1.mesh.n_nodes
+        np.testing.assert_allclose(other.result.displacement, r1.displacement, atol=1e-13)
+        other.open(tmp_path / "box.msh")                          # a mesh-file model: meshed again
+        other.add_fixture(2, faces_at(other, 0, 0.0))
+        other.add_load("force", 2, faces_at(other, 0, 60.0), 500, (0, 0, -1))
+        other.set_material(get_material("6061"))
+        other.generate_mesh()
+        other.solve()
+        p2 = other.save_project(tmp_path / "msh.feaproj", include_results=True)
+        other.open(p2)
+        assert other.result_is_current
+        np.testing.assert_allclose(other.result.displacement, r1.displacement, atol=1e-13)
+    finally:
+        other.close()
+
+
+def test_saved_mesh_that_does_not_fit_is_dropped(project, tmp_path):
+    import io
+    import zipfile
+
+    project.new_shape("rectangle", width=100, height=20)
+    project.add_fixture(1, edges_at(project, x=0.0))
+    project.add_load("force", 1, edges_at(project, x=100.0), 100, (1, 0, 0))
+    project.set_material(get_material("A36"))
+    project.generate_mesh(MeshSettings(size=5))
+    project.solve()
+    path = project.save_project(tmp_path / "a.feaproj", include_results=True)
+    with zipfile.ZipFile(path) as z:
+        members = {n: z.read(n) for n in z.namelist()}
+    with np.load(io.BytesIO(members["mesh.npz"])) as a:
+        arrays = {k: a[k] for k in a.files}
+    for k in arrays:
+        if k.startswith("x"):
+            arrays[k] = arrays[k] + 500.0                    # nodes nowhere near the part
+    buf = io.BytesIO()
+    np.savez_compressed(buf, **arrays)
+    members["mesh.npz"] = buf.getvalue()
+    bad = tmp_path / "bad.feaproj"
+    with zipfile.ZipFile(bad, "w") as z:
+        for n, data in members.items():
+            z.writestr(n, data)
+    other = Project()
+    try:
+        other.open(bad)
+        assert "did not fit" in other.geometry_note
+        assert other.mesh is None and len(other.fixtures) == 1
+        assert len(other.display_data().faces)                    # the preview is back
+    finally:
+        other.close()

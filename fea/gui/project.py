@@ -1342,12 +1342,13 @@ class Project:
     def mark_saved(self) -> None:
         self._saved_state = self._state() if self.has_model else None
 
-    def save_project(self, path: str | os.PathLike) -> Path:
+    def save_project(self, path: str | os.PathLike, *, include_results: bool = False) -> Path:
         """Save the model (geometry, split lines, fixtures, loads, material, mesh settings and
-        controls) to a ``.feaproj`` file. The mesh and results are not saved."""
+        controls) to a ``.feaproj`` file. ``include_results``: also the mesh, so opening the file
+        restores it and solves again (same results); otherwise mesh and solve after opening."""
         from .project_file import save
 
-        return save(self, path)
+        return save(self, path, include_results=include_results)
 
     def open_project(self, path: str | os.PathLike) -> None:
         """Open a ``.feaproj`` file saved by :meth:`save_project`."""

@@ -200,6 +200,13 @@ class MainWindow(QtWidgets.QMainWindow):
         m.addAction(self.act_new)
         m.addAction(self.act_save)
         m.addAction(self.act_save_as)
+        self.act_save_results = QtGui.QAction("Save mesh and results in project files", self, checkable=True)
+        self.act_save_results.setToolTip("Opening the project then restores the mesh and solves it again, "
+                                         "so the results are back without meshing and solving by hand "
+                                         "(bigger files)")
+        self.act_save_results.setChecked(bool(app_settings.value("save_results", False, bool)))
+        self.act_save_results.toggled.connect(lambda on: app_settings.set_value("save_results", bool(on)))
+        m.addAction(self.act_save_results)
         m.addSeparator()
         m.addAction(self.act_picture)
         m.addAction(self.act_report)
@@ -603,7 +610,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 return False
         try:
             with self._busy("Saving project..."):
-                saved = p.save_project(path)
+                saved = p.save_project(path, include_results=self.act_save_results.isChecked())
         except Exception as exc:
             self._error("Could not save project", exc)
             return False
@@ -672,7 +679,12 @@ class MainWindow(QtWidgets.QMainWindow):
         if p.suffix.lower() == PROJECT_EXTENSION:
             self._sync_unit_actions()
             note = f"  ({self.project.geometry_note})" if self.project.geometry_note else ""
-            self.statusBar().showMessage(f"Opened project {p.name}. Mesh and solve to see results.{note}", 12000)
+            if self.project.result_is_current:
+                self._show_new_result(self.project.result)
+                self.statusBar().showMessage(f"Opened project {p.name} with its mesh and results.{note}", 12000)
+            else:
+                self.statusBar().showMessage(f"Opened project {p.name}. Mesh and solve to see results.{note}",
+                                             12000)
 
     def _choose_stl_unit(self, p: Path) -> str | None:
         """Ask what unit the numbers in an STL file are in (STL stores none); None: cancelled."""
@@ -1033,6 +1045,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self._error("Solve failed", exc)
             self.refresh()
             return
+        self._show_new_result(result)
+        fos, _ = result.peak("Factor of safety")
+        vm, _ = result.peak("von Mises stress")
+        d, _ = result.peak("Displacement magnitude")
+        self.statusBar().showMessage(f"Solved: max displacement {units.fmt(d, 'length')}, max von Mises "
+                                     f"{units.fmt(vm, 'stress')}, min factor of safety {fos:.3g}", 15000)
+
+    def _show_new_result(self, result) -> None:
+        """Switch to the results view of a result that was just computed (or opened)."""
         self._scale = None
         fields = result.available_fields()
         self.field_combo.blockSignals(True)
@@ -1043,11 +1064,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.field_combo.blockSignals(False)
         self.showing_results = True
         self.refresh()
-        fos, _ = result.peak("Factor of safety")
-        vm, _ = result.peak("von Mises stress")
-        d, _ = result.peak("Displacement magnitude")
-        self.statusBar().showMessage(f"Solved: max displacement {units.fmt(d, 'length')}, max von Mises "
-                                     f"{units.fmt(vm, 'stress')}, min factor of safety {fos:.3g}", 15000)
 
     def convergence(self) -> None:
         if not self._require_model():

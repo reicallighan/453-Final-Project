@@ -775,3 +775,26 @@ def test_animate_deformation(window, app):
     window.anim_btn.setChecked(True)
     window.show_model_view()
     assert not window.anim_btn.isChecked() and not v.animating
+
+
+def test_save_and_open_project_with_results(window, app, monkeypatch, tmp_path):
+    from fea.gui import app_settings
+
+    p = _solved_box(window)
+    u = p.result.displacement.copy()
+    path = tmp_path / "solved.feaproj"
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", lambda *a, **k: (str(path), ""))
+    window.act_save_results.setChecked(True)
+    try:
+        assert app_settings.value("save_results", False, bool)
+        assert window.save_project()
+    finally:
+        window.act_save_results.setChecked(False)
+    assert not app_settings.value("save_results", False, bool)
+    p.new_shape("box")
+    window._after_model_loaded()
+    window.open_file(str(path))
+    assert window.project.result_is_current and window.showing_results
+    assert window.field_combo.currentText() == "von Mises stress"
+    np.testing.assert_allclose(window.project.result.displacement, u, atol=1e-13)
+    assert "with its mesh and results" in window.statusBar().currentMessage()

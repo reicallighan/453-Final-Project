@@ -12,11 +12,18 @@ A project file is a zip archive with two members:
 Gmsh numbers faces and edges as it reads a file, and those numbers can differ between the
 original file and the stored copy. So every fixture, load and mesh control also records one
 point on each of its entities (``anchors``); opening a project finds the entities at those
-points again. The mesh and the results are not saved: mesh and solve again after opening.
+points again.
+
+Optionally (``include_results``) the archive also holds ``mesh.npz``: the analysis mesh, node by
+node and element by element for each face / edge / point, and a flag that the model was
+solved. Opening puts the mesh back on the entities its nodes lie on (found by position, like
+the anchors) and solves it again, which gives the same numbers as before (same mesh, same
+loads). Without it, mesh and solve again after opening.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -24,6 +31,8 @@ import tempfile
 import zipfile
 from dataclasses import asdict
 from pathlib import Path
+
+import numpy as np
 
 from ..materials import Material
 from . import split_lines as _split
@@ -102,9 +111,115 @@ def _anchored(item, snap) -> dict:
     return d
 
 
+# --------------------------------------------------------------------------- mesh
+def _mesh_arrays(project: Project) -> dict[str, np.ndarray]:
+    """The analysis mesh, per entity: node tags / coordinates and elements (for ``mesh.npz``)."""
+    gmsh = project._gmsh
+    out: dict[str, np.ndarray] = {}
+    ents = []
+    for dim in range(project.model_dim + 1):
+        for _, tag in gmsh.model.getEntities(dim):
+            ntags, xyz, _ = gmsh.model.mesh.getNodes(dim, tag, includeBoundary=False)
+            types, etags, enodes = gmsh.model.mesh.getElements(dim, tag)
+            if not len(ntags) and not len(types):
+                continue
+            i = len(ents)
+            ents.append((dim, tag))
+            out[f"n{i}"] = np.asarray(ntags, dtype=np.int64)
+            out[f"x{i}"] = np.asarray(xyz, dtype=float).reshape(-1, 3)
+            out[f"t{i}"] = np.asarray(types, dtype=np.int64)
+            for j, (et, en) in enumerate(zip(etags, enodes)):
+                out[f"e{i}_{j}"] = np.asarray(et, dtype=np.int64)
+                out[f"c{i}_{j}"] = np.asarray(en, dtype=np.int64)
+    out["entities"] = np.asarray(ents, dtype=np.int64).reshape(-1, 2)
+    return out
+
+
+def _samples(arrays, i: int, lookup) -> np.ndarray:
+    """Points on saved entity ``i``: its own nodes, or the centres of its elements."""
+    x = arrays[f"x{i}"]
+    if len(x):
+        return x[:: max(1, len(x) // 16)][:16]
+    pts = []
+    gmsh_nodes, coords = lookup
+    for j in range(len(arrays[f"t{i}"])):
+        conn = arrays[f"c{i}_{j}"]
+        n = len(arrays[f"e{i}_{j}"])
+        c = coords[np.searchsorted(gmsh_nodes, conn)].reshape(n, -1, 3).mean(axis=1)
+        pts.append(c)
+    return np.concatenate(pts)[:16] if pts else np.zeros((0, 3))
+
+
+def _restore_mesh(project: Project, arrays) -> str:
+    """Put a saved mesh back on the model's entities; returns "" or why it could not."""
+    gmsh = project._gmsh
+    ents = [tuple(int(v) for v in e) for e in arrays["entities"]]
+    all_tags = np.concatenate([arrays[f"n{i}"] for i in range(len(ents))])
+    all_xyz = np.concatenate([arrays[f"x{i}"] for i in range(len(ents))])
+    order = np.argsort(all_tags)
+    lookup = (all_tags[order], all_xyz[order])
+    snap = project._current_snapshot()
+    target: dict[int, int] = {}
+    for dim in range(project.model_dim + 1):
+        idx = [i for i, e in enumerate(ents) if e[0] == dim]
+        current = [t for _, t in gmsh.model.getEntities(dim)]
+        if dim < project.model_dim:
+            samples = [_samples(arrays, i, lookup) for i in idx]
+            sample_tags = np.concatenate([np.full(len(p), i) for i, p in zip(idx, samples)]) if idx else []
+            pts = np.concatenate(samples) if idx else np.zeros((0, 3))
+            target.update(_split._vote(pts, np.asarray(sample_tags), snap, dim))
+        else:                                    # the solid / plate: by bounding box
+            for i in idx:
+                lo = arrays[f"x{i}"].min(axis=0) if len(arrays[f"x{i}"]) else None
+                if len(current) == 1:
+                    target[i] = current[0]
+                elif lo is not None:
+                    hi = arrays[f"x{i}"].max(axis=0)
+                    gaps = []
+                    for t in current:
+                        b = np.asarray(gmsh.model.getBoundingBox(dim, t))
+                        gaps.append(np.abs(b[:3] - lo).sum() + np.abs(b[3:] - hi).sum())
+                    target[i] = current[int(np.argmin(gaps))]
+        missing = [i for i in idx if i not in target]
+        hits = [target[i] for i in idx if i in target]
+        if missing or len(set(hits)) != len(hits):
+            return "the saved mesh did not fit the geometry: mesh and solve again"
+    gmsh.model.mesh.clear()
+    for i, (dim, _) in enumerate(ents):
+        if len(arrays[f"n{i}"]):
+            gmsh.model.mesh.addNodes(dim, target[i], arrays[f"n{i}"], arrays[f"x{i}"].ravel())
+    for i, (dim, _) in enumerate(ents):
+        for j, et in enumerate(arrays[f"t{i}"]):
+            gmsh.model.mesh.addElementsByType(target[i], int(et), arrays[f"e{i}_{j}"], arrays[f"c{i}_{j}"])
+    return ""
+
+
+def _convergence_dict(study) -> dict | None:
+    if study is None:
+        return None
+    try:
+        return asdict(study)
+    except TypeError:
+        return None
+
+
+def _convergence(d):
+    if not d:
+        return None
+    from ..adaptivity import ConvergenceStep, ConvergenceStudy
+
+    d = dict(d)
+    d["steps"] = [ConvergenceStep(**s) for s in d.get("steps", [])]
+    return ConvergenceStudy(**d)
+
+
 # --------------------------------------------------------------------------- save
-def save(project: Project, path: str | os.PathLike) -> Path:
-    """Write ``project`` to a ``.feaproj`` file (the extension is added if missing)."""
+def save(project: Project, path: str | os.PathLike, *, include_results: bool = False) -> Path:
+    """Write ``project`` to a ``.feaproj`` file (the extension is added if missing).
+
+    ``include_results``: also store the current mesh (and that the model was solved), so opening
+    the file gives the same mesh and results without meshing and solving by hand.
+    """
     if not project.has_model:
         raise ValueError("there is no model to save")
     path = Path(path)
@@ -138,10 +253,25 @@ def save(project: Project, path: str | os.PathLike) -> Path:
         data["geometry"] = {"file": member, "kind": kind}
         if kind == "stl":
             data["geometry"]["stl_unit"] = project.stl_unit
+        mesh = None
+        if include_results and project.mesh is not None and project.mesh_is_current:
+            buf = io.BytesIO()
+            if project.is_mesh_only:              # the mesh is the stored file: just mesh it again
+                data["mesh"] = {"file": None}
+            else:
+                np.savez_compressed(buf, **_mesh_arrays(project))
+                mesh = buf.getvalue()
+                data["mesh"] = {"file": "mesh.npz"}
+            data["mesh"].update(note=project.mesh_note, repair_note=project.mesh_repair_note,
+                                solved=project.result_is_current,
+                                convergence=_convergence_dict(project.convergence)
+                                if project.result_is_current else None)
         part = Path(tmp) / "out.feaproj"
         with zipfile.ZipFile(part, "w", compression=zipfile.ZIP_DEFLATED) as z:
             z.writestr("project.json", json.dumps(data, indent=2))
             z.write(Path(tmp) / member, member)
+            if mesh is not None:
+                z.writestr("mesh.npz", mesh)
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(part), str(path))       # write the whole file, then put it in place
     project.project_path = path
@@ -161,6 +291,8 @@ def load(project: Project, path: str | os.PathLike) -> None:
             if int(data.get("version", 0)) > VERSION:
                 raise ValueError(f"{path.name} was saved by a newer version of the app")
             member = data["geometry"]["file"]
+            saved_mesh = data.get("mesh") or None
+            mesh_bytes = z.read(saved_mesh["file"]) if saved_mesh and saved_mesh.get("file") else None
             folder = Path(tempfile.mkdtemp(prefix="megn453-fea-"))
             try:
                 z.extract(member, folder)
@@ -231,8 +363,46 @@ def load(project: Project, path: str | os.PathLike) -> None:
         project.mesh_controls = [x for x in (resolve(MeshControl, d) for d in data.get("mesh_controls", [])) if x]
     finally:
         project._restoring = False
-    project.geometry_note = "; ".join(notes)
     project.project_path = path
     project._changed()
+    if saved_mesh:
+        notes.extend(_load_results(project, saved_mesh, mesh_bytes))
+    project.geometry_note = "; ".join(notes)
     project.reset_history()
     project.mark_saved()
+
+
+def _load_results(project: Project, saved: dict, mesh_bytes: bytes | None) -> list[str]:
+    """Restore the saved mesh and solve again; returns notes about what could not be done."""
+    try:
+        if mesh_bytes is None:
+            project.generate_mesh()               # a .msh model: its mesh is the geometry file
+        else:
+            with np.load(io.BytesIO(mesh_bytes)) as arrays:
+                why = _restore_mesh(project, {k: arrays[k] for k in arrays.files})
+            if why:
+                project._ensure_preview()
+                return [why]
+            project._preview = False
+            project._sync_groups()
+            from ..mesh.gmsh_io import from_gmsh_model
+
+            project.mesh = from_gmsh_model()
+            project.mesh_is_current = True
+        project.mesh_note = saved.get("note", "") or ""
+        project.mesh_repair_note = saved.get("repair_note", "") or ""
+    except Exception as exc:                       # an unreadable mesh must not stop the opening
+        project.mesh, project.mesh_is_current = None, False
+        try:
+            project._gmsh.model.mesh.clear()
+            project._ensure_preview()
+        except Exception:
+            pass
+        return [f"the saved mesh could not be restored ({exc}): mesh and solve again"]
+    if saved.get("solved"):
+        try:
+            project.solve()
+            project.convergence = _convergence(saved.get("convergence"))
+        except Exception as exc:
+            return [f"solving the saved mesh failed ({exc})"]
+    return []
