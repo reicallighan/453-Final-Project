@@ -204,6 +204,28 @@ class _ItemDialog(QtWidgets.QDialog):
         picker.changed.connect(lambda: self.previewChanged.emit(picker.checked()))
         self.resize(420, 560)
 
+    def event(self, e: QtCore.QEvent) -> bool:
+        # rows shown or hidden (another type picked): grow so nothing overlaps
+        if e.type() == QtCore.QEvent.LayoutRequest:
+            QtCore.QTimer.singleShot(0, self._fit_height)
+        return super().event(e)
+
+    def _fit_height(self) -> None:
+        """Grow (never shrink) to the height the content needs at the current width.
+
+        Qt's minimum size leaves out the extra lines of word-wrapped help text, so without this
+        the list and the rows below it can be drawn on top of each other.
+        """
+        lay = self.layout()
+        if lay is None:
+            return
+        need = lay.totalHeightForWidth(self.width()) if lay.hasHeightForWidth() else lay.sizeHint().height()
+        screen = self.screen()
+        if screen is not None:
+            need = min(need, screen.availableGeometry().height() - 60)
+        if need > self.height():
+            self.resize(self.width(), need)
+
     def _submit(self) -> None:
         try:
             new, old = self._build()
@@ -812,8 +834,12 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
         self.assign_btn.clicked.connect(self._assign)
         close.clicked.connect(self.accept)
         self.units.currentTextChanged.connect(self._fill)
-        self._fill()
         self.resize(820, 460)
+        self._fill()
+
+    def showEvent(self, e: QtGui.QShowEvent) -> None:
+        super().showEvent(e)
+        _fit_table(self, self.table)
 
     def materials(self) -> list[Material]:
         return list(MATERIAL_LIBRARY.values()) + list(self.project.custom_materials)
@@ -842,7 +868,7 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
                     font.setBold(True)
                     item.setFont(font)
                 self.table.setItem(r, c, item)
-        self.table.resizeColumnsToContents()
+        _fit_table(self, self.table)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.current.setText(f"Assigned: <b>{self.project.material.name}</b>" if self.project.material
                              else "Assigned: <i>none</i>")
@@ -863,6 +889,26 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
         self.project.set_material(m)
         self.assigned.emit(m)
         self._fill()
+
+
+def _fit_table(dialog: QtWidgets.QDialog, table: QtWidgets.QTableWidget, pad: int = 18) -> None:
+    """Size the columns to their text plus padding, and widen the dialog to show them all.
+
+    Run it again once the dialog is shown: before that the style's cell padding is not known
+    yet and the columns come out too narrow (text cut off with '...').
+    """
+    table.resizeColumnsToContents()
+    for c in range(table.columnCount()):
+        table.setColumnWidth(c, table.columnWidth(c) + pad)
+    need = (sum(table.columnWidth(c) for c in range(table.columnCount()))
+            + table.verticalScrollBar().sizeHint().width() + 2 * table.frameWidth())
+    margins = dialog.layout().contentsMargins() if dialog.layout() else QtCore.QMargins()
+    need += margins.left() + margins.right()
+    screen = dialog.screen()
+    if screen is not None:
+        need = min(need, screen.availableGeometry().width() - 40)
+    if need > dialog.width():
+        dialog.resize(need, dialog.height())
 
 
 def _fmt(v: float) -> str:
@@ -1080,6 +1126,8 @@ class VerificationDialog(QtWidgets.QDialog):
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
+        dark = self.palette().color(QtGui.QPalette.Base).lightness() < 128
+        good, bad = ("#3fb950", "#ff7b72") if dark else ("#0a7a1e", "#b3261e")
         for r, c in enumerate(checks):
             cells = [c["case"], c["quantity"], f"{c['expected']:.6g}", f"{c['computed']:.6g}", c["unit"],
                      f"{c['error_percent']:.3g}", f"{c['tolerance']:g}", "pass" if c["passed"] else "FAIL",
@@ -1089,12 +1137,11 @@ class VerificationDialog(QtWidgets.QDialog):
                 if 2 <= col <= 6:
                     item.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
                 if col == 7:
-                    item.setForeground(QtGui.QColor("#0a7a1e" if c["passed"] else "#b3261e"))
+                    item.setForeground(QtGui.QColor(good if c["passed"] else bad))
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
                 self.table.setItem(r, col, item)
-        self.table.resizeColumnsToContents()
         self.table.horizontalHeader().setStretchLastSection(True)
         layout.addWidget(self.table, 1)
         text = "\t".join(self.COLUMNS) + "\n" + "\n".join(
@@ -1105,7 +1152,12 @@ class VerificationDialog(QtWidgets.QDialog):
         copy.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(text))
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        self.resize(1100, 420)
+        self.resize(1100, 480)
+        _fit_table(self, self.table)
+
+    def showEvent(self, e: QtGui.QShowEvent) -> None:
+        super().showEvent(e)
+        _fit_table(self, self.table)
 
 
 class ReportDialog(QtWidgets.QDialog):

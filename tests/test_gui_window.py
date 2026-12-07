@@ -878,3 +878,37 @@ def test_verification_menu(window, app):
     assert "checks passed" in dlg.summary.text()
     assert window.project.name.startswith("Box") or window.project.model_dim == 3
     dlg.close()
+
+
+def test_dialogs_fit_their_content(window, app):
+    """Extra rows make an item dialog taller, and table columns show their whole text."""
+    from fea.gui.dialogs import MaterialLibraryDialog, VerificationDialog
+
+    p = window.project
+    p.new_shape("box", length=100, width=40, height=20)
+    window._after_model_loaded()
+    window.add_fixture()
+    dlg = window._open_dialog
+    dlg.kind.setCurrentIndex(dlg.kind.findData("displacement"))   # three more rows
+    for _ in range(5):
+        app.processEvents()
+    lay = dlg.layout()
+    assert dlg.height() >= min(lay.totalHeightForWidth(dlg.width()),
+                               dlg.screen().availableGeometry().height() - 60)
+    picker = dlg.picker
+    assert picker.sync.geometry().top() >= picker.list.geometry().bottom()   # no overlap
+    dlg.reject()
+
+    checks = [{"case": "Thick cylinder, inside pressure (2D)", "quantity": "radial displacement at the bore",
+               "expected": 0.0009408, "computed": 0.000940748, "unit": "mm", "error_percent": 0.00552,
+               "tolerance": 1.0, "passed": True, "reference": "Lamé, plane strain"}]
+    for d in (MaterialLibraryDialog(p, window), VerificationDialog(checks, window)):
+        d.setAttribute(QtCore.Qt.WA_DontShowOnScreen, True)
+        d.show()
+        app.processEvents()
+        t = d.table
+        # the Windows 11 style draws cells with more padding than its size hint allows for, so
+        # a column only as wide as the hint cuts its text off ("200,...")
+        for c in range(t.columnCount() - 1):                  # the last column stretches
+            assert t.columnWidth(c) >= t.sizeHintForColumn(c) + 12, (type(d).__name__, c)
+        d.close()
