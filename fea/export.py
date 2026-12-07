@@ -74,7 +74,8 @@ def export_csv(result, path, convert: Convert | None = None) -> Path:
     """Write one row per node: node number, x, y, z and every result field."""
     path = Path(path)
     names, tags, values = nodal_table(result, convert)
-    with path.open("w", encoding="utf-8", newline="") as f:
+    # utf-8 with a BOM: Excel then reads the σ / ² in the column names correctly
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
         f.write(",".join(['node'] + [f'"{n}"' if "," in n else n for n in names]) + "\n")
         for tag, row in zip(tags, values):
             f.write(f"{int(tag)}," + ",".join(_num(x) for x in row) + "\n")
@@ -126,7 +127,9 @@ def export_vtu(result, path, convert: Convert | None = None) -> Path:
         if field.startswith("Displacement ") and field != "Displacement magnitude":
             continue                                       # in the displacement vector
         v, unit = convert(np.asarray(result.field(field), dtype=float), result.field_unit(field))
-        v = np.where(np.isfinite(v), v, np.where(v > 0, 1e30, -1e30))   # ParaView reads no "inf"
+        # VTK's ascii reader takes neither "inf" nor "nan": inf (factor of safety where nothing
+        # is stressed) becomes +-1e30; NaN (the solver gives none) becomes 0, not -1e30
+        v = np.where(np.isinf(v), np.sign(v) * 1e30, np.nan_to_num(v, nan=0.0))
         point_data.append((f"{field} ({unit})" if unit else field, 1, v))
 
     names = [m.name for m in result.materials]

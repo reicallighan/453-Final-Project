@@ -712,8 +712,9 @@ class ModelViewer(QtWidgets.QWidget):
         regions = result.region_nodes() if hasattr(result, "region_nodes") else [np.arange(len(values))]
         u = f" {units.unit('stress')}"
         rows = []                                  # (ratio, max stress, yield, material)
-        for m, nodes in zip(mats, regions):
-            v = values[nodes] if len(nodes) else np.zeros(0)
+        for i, (m, nodes) in enumerate(zip(mats, regions)):
+            own = values if len(mats) == 1 else units.to_display(result.material_field(field, i), "stress")
+            v = own[nodes] if len(nodes) else np.zeros(0)          # (each material's own side of a bond)
             v = v[np.isfinite(v)]
             if not v.size:
                 continue

@@ -283,7 +283,7 @@ class MaterialAssignment:
 
     ``centers`` and ``boxes``: where the bodies are (their centres and bounding boxes
     ``(xmin, ymin, zmin, xmax, ymax, zmax)``, mm), to find them again when split lines or a reload
-    renumber the entities. A body cut in pieces (a 2D split line) gives its material to each piece.
+    renumber the entities (split lines never cut a body: they divide faces and edges).
     """
 
     name: str
@@ -299,16 +299,25 @@ class MaterialAssignment:
         return f"{self.material.name} on {body} {shown}"
 
 
-def _bond_bodies(gmsh) -> None:
+def _bond_bodies(gmsh) -> str:
     """Fragment all bodies of the model together, so bodies that touch share their faces (2D:
-    edges) and get one connected mesh: they are bonded. Single bodies are left alone."""
+    edges) and get one connected mesh: they are bonded. Single bodies are left alone.
+
+    Returns a note when solids overlapped (each overlap becomes a body of its own), else "".
+    """
     occ = gmsh.model.occ
     dim = max((d for d, _ in occ.getEntities()), default=0)
     if dim < 2:
-        return
+        return ""
     bodies = occ.getEntities(dim)
-    if len(bodies) > 1:
-        occ.fragment(bodies, [])
+    if len(bodies) < 2:
+        return ""
+    occ.fragment(bodies, [])
+    extra = len(occ.getEntities(dim)) - len(bodies)
+    if extra > 0:
+        return (f"{extra} {'body was' if extra == 1 else 'bodies were'} added where solids overlap; "
+                "each overlap is a body of its own (give it a material with Material of bodies)")
+    return ""
 
 
 @dataclass(frozen=True)
@@ -430,6 +439,7 @@ class Project:
         self.mesh_controls: list[MeshControl] = []
         self.material_assignments: list[MaterialAssignment] = []   # other materials on some bodies
         self.geometry_note = ""          # what the last split-line change did to fixtures / loads
+        self.load_note = ""              # what opening the file did (e.g. overlapping solids)
         self._base_geometry: Path | None = None   # BREP of the geometry before any split line
         self._tmpdir: str | None = None
         self.material: Material | None = None
@@ -521,6 +531,7 @@ class Project:
             self._reset_model()
             raise RuntimeError(f"Gmsh could not read {display_name}: {exc}") from exc
         self._loaded_from = p
+        note = ""
         if ext in STL_EXTENSIONS:
             self._stl_source = p
             self.stl_unit = stl_unit
@@ -544,11 +555,12 @@ class Project:
             self._mesh_only = True
         else:
             try:
-                _bond_bodies(gmsh)            # touching bodies share their faces: bonded together
-                gmsh.model.occ.synchronize()
-            except Exception:
-                pass                          # leave the bodies as they are
+                note = _bond_bodies(gmsh)     # touching bodies share their faces: bonded together
+            except Exception as exc:          # keep the bodies as they are, unconnected
+                note = f"the solids could not be bonded together ({exc})"
+            gmsh.model.occ.synchronize()
         self._finish_load(display_name, source)
+        self.load_note = note
 
     def _make_stl_volume(self) -> None:
         """Turn an STL triangulation into selectable faces and a meshable volume."""
@@ -630,6 +642,7 @@ class Project:
         occ.synchronize()
         dims = ", ".join(f"{v:g}" for v in values.values())
         self._finish_load(f"{label.split(' (')[0]} {dims}", None)
+        self.load_note = ""
 
     def _drop_tmpdir(self) -> None:
         if getattr(self, "_tmpdir", None):
@@ -1122,31 +1135,39 @@ class Project:
             out |= {int(x) for x in down}
         return sorted(out)
 
-    def _find_bodies(self, centers, boxes=(), known=()) -> tuple[int, ...]:
-        """Bodies at ``centers``: bodies keep their place when split lines or a reload renumber
-        them. A centre with no body there (the body was cut in pieces) takes the new pieces inside
-        its bounding box - the bodies inside it whose centre is none of the ``known`` centres."""
+    def body_pieces(self) -> list[list[int]]:
+        """Bodies grouped into connected pieces (bodies that share a face, 2D: an edge)."""
+        bodies = [b.tag for b in self.bodies()]
+        bounds = {t: set(self.body_faces([t])) for t in bodies}
+        pieces: list[list[int]] = []
+        left = set(bodies)
+        while left:
+            todo, piece = [left.pop()], []
+            while todo:
+                t = todo.pop()
+                piece.append(t)
+                near = [o for o in left if bounds[o] & bounds[t]]
+                left -= set(near)
+                todo += near
+            pieces.append(sorted(piece))
+        return sorted(pieces)
+
+    def _find_bodies(self, centers, boxes=()) -> tuple[int, ...]:
+        """Bodies with these centres (and bounding boxes): bodies keep their place and size
+        when a reload or undo renumbers them. Bodies that are no longer there are skipped."""
         bodies = self.bodies()
         tol = 1e-5 * self.size
-
-        def at(c):
-            best = min(bodies, key=lambda b: float(np.linalg.norm(np.subtract(b.centroid, c))), default=None)
-            ok = best is not None and np.linalg.norm(np.subtract(best.centroid, c)) <= tol
-            return best.tag if ok else None
-
         found = set()
         for i, c in enumerate(centers):
-            tag = at(c)
-            if tag is not None:
-                found.add(tag)
-            elif i < len(boxes):
-                lo, hi = np.asarray(boxes[i][:3]) - tol, np.asarray(boxes[i][3:]) + tol
-                for b in bodies:
-                    if any(np.linalg.norm(np.subtract(b.centroid, k)) <= tol for k in known):
-                        continue           # a body that is still there (it has its own material)
-                    bb = np.asarray(self._gmsh.model.getBoundingBox(self.model_dim, b.tag))
-                    if np.all(bb[:3] >= lo) and np.all(bb[3:] <= hi):
-                        found.add(b.tag)
+            box = np.asarray(boxes[i]) if i < len(boxes) else None
+            for b in bodies:
+                if np.linalg.norm(np.subtract(b.centroid, c)) > tol:
+                    continue
+                if box is not None and np.abs(np.asarray(self._gmsh.model.getBoundingBox(self.model_dim, b.tag))
+                                              - box).max() > tol:
+                    continue                    # same centre, other size (e.g. a shaft in a sleeve)
+                found.add(b.tag)
+                break
         return tuple(sorted(found))
 
     def _moved(self, ma: MaterialAssignment, tags) -> MaterialAssignment:
@@ -1160,10 +1181,9 @@ class Project:
     def _refind_assignments(self, items) -> tuple[list, list[str]]:
         """Material assignments with their bodies found again by position; names of lost ones."""
         existing = {b.tag for b in self.bodies()}
-        known = [c for ma in items for c in ma.centers]
         out, lost = [], []
         for ma in items:
-            tags = (self._find_bodies(ma.centers, ma.boxes, known) if ma.centers
+            tags = (self._find_bodies(ma.centers, ma.boxes) if ma.centers
                     else tuple(t for t in ma.tags if t in existing))
             if tags:
                 out.append(ma if tags == tuple(ma.tags) else self._moved(ma, tags))
@@ -2228,8 +2248,15 @@ class Project:
         if self.material_assignments:
             names = ", ".join(dict.fromkeys(m.name for m in assigned.values()))
             out.append(("ok", f"{len(self.material_assignments)} body material(s): {names}"))
-        if len(self.bodies()) > 1 and not self._mesh_only:
-            out.append(("ok", f"{len(self.bodies())} bodies, bonded where they touch"))
+        if len(self.bodies()) > 1:
+            pieces = self.body_pieces()
+            if len(pieces) == 1:
+                out.append(("ok", f"{len(self.bodies())} bodies, bonded where they touch"))
+            else:
+                out.append(("warning", f"{len(self.bodies())} bodies in {len(pieces)} separate pieces: pieces "
+                                       "that share no face are not connected, so each needs its own fixtures"))
+        if self.load_note:
+            out.append(("warning", self.load_note))
         out.append(("ok", f"{len(self.fixtures)} fixture(s)") if self.fixtures else
                    ("warning", "No fixtures: the part could move freely"))
         if self.loads:

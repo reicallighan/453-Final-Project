@@ -50,7 +50,7 @@ python -m fea version
 ```
 
 ```
-fea     0.2.0
+fea     0.3.0
 gmsh    4.15.2
 numpy   2.5.5
 python  3.15.2  (...\.venv\Scripts\python.exe)

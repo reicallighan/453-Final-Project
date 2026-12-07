@@ -86,12 +86,15 @@ def build_html(project, *, image: str | None = None, image_caption: str = "") ->
         assigned = p.materials_by_body()
         rows = []
         for mat in p.used_materials():
-            on = [b.tag for b in p.bodies() if assigned.get(b.tag, m) is mat]
+            on = [b.tag for b in p.bodies() if assigned.get(b.tag, m) == mat]     # (equal, not the same object)
             rows.append([mat.name, ", ".join(map(str, on)) or "-", units.fmt(mat.E, "stress", 5), f"{mat.nu:g}",
                          units.fmt(mat.yield_strength, "stress", 5),
                          units.fmt(mat.density, "density", 4) if mat.density else "-",
                          f"{units.to_display(mat.alpha, 'expansion'):.4g}" if mat.alpha else "-"])
-        parts.append(f"<p>{len(p.bodies())} bodies, bonded where they touch.</p>")
+        pieces = p.body_pieces()
+        parts.append(f"<p>{len(p.bodies())} bodies, bonded where they touch.</p>" if len(pieces) == 1 else
+                     f"<p class='warn'>{len(p.bodies())} bodies in {len(pieces)} separate pieces (not "
+                     "connected to each other).</p>")
         parts.append(_table(["Material", "Bodies", "E", "ν", "Yield strength", "Density",
                              f"α ({units.unit('expansion')})"], rows))
     elif m is None:

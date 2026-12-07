@@ -1087,7 +1087,7 @@ def test_export_results_and_show_the_math(window, app, monkeypatch, tmp_path):
 
     p = _solved_box(window, size=20.0)
     csv = window.export_results(str(tmp_path / "r.csv"))
-    assert csv and (tmp_path / "r.csv").read_text(encoding="utf-8").startswith("node,x (mm)")
+    assert csv and (tmp_path / "r.csv").read_text(encoding="utf-8-sig").startswith("node,x (mm)")
     from fea.gui import units
 
     units.set_system("US")

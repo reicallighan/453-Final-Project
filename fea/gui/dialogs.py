@@ -89,10 +89,15 @@ class UnitSpin(QtWidgets.QDoubleSpinBox):
         self.setSuffix(f" {u}" if u else "")
 
     def model_value(self) -> float:
+        # the exact value given, unless the number was changed since: the box only shows a
+        # rounded number (50 N shown as 0.0112404 kip must still be 50 N, also after switching back)
+        if getattr(self, "_exact", None) is not None and self.value() == self._shown:
+            return self._exact
         return float(units.from_unit(self.value(), self.quantity, self.unit))
 
     def set_model_value(self, value: float) -> None:
         self.setValue(float(units.to_unit(value, self.quantity, self.unit)))
+        self._exact, self._shown = float(value), self.value()
 
 
 # ---------------------------------------------------------------------------
@@ -1704,11 +1709,10 @@ class GraphDialog(QtWidgets.QDialog):
         if len(mats) == 1:
             groups = [(mats[0], float(np.max(val)), "Yield strength")]
         else:
-            field = units.to_display(np.asarray(r.field(q), dtype=float), "stress")
             groups = []
-            for m, nodes in zip(mats, r.region_nodes()):
-                groups.append((m, float(np.max(field[nodes])) if len(nodes) else 0.0,
-                               f"Yield {m.name}"))
+            for i, (m, nodes) in enumerate(zip(mats, r.region_nodes())):
+                own = units.to_display(np.asarray(r.material_field(q, i), dtype=float), "stress")
+                groups.append((m, float(np.max(own[nodes])) if len(nodes) else 0.0, f"Yield {m.name}"))
             top = max([top] + [g[1] for g in groups])
         lines = []
         for k, (m, vmax, name) in enumerate(groups):

@@ -183,8 +183,12 @@ click **Assign to bodies...**. Choose the material, then click a face of each bo
 3D view (Ctrl+click for several), or tick the bodies in the list. Bodies you leave out keep
 the model's main material. The assignments are listed under **Material** in the sidebar
 (double-click to edit, Delete to remove) and are saved in the project. Gravity and ΔT need the
-density and α of every material used. Each body is checked against **its own** yield strength,
-and where two materials meet, the weaker one counts.
+density and α of every material used. Each body is checked against **its own** yield strength.
+Stress jumps where two materials meet, so it is not averaged across the bond: the colour plot
+shows the higher of the two sides there, and the factor of safety is the lower of the two
+(each side's own stress against its own yield strength). If you open a STEP file whose solids
+overlap, each overlap becomes a body of its own (the Checks panel says so), and solids that
+touch nothing else are separate pieces that need their own fixtures.
 
 **2D models only:** double-click *Thickness ...* in the sidebar to set the plate thickness and
 plane stress or plane strain.

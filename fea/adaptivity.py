@@ -61,7 +61,12 @@ def zz_error(result: StaticResult) -> ErrorEstimate:
         et = er.block.etype
         pts, _ = _rule(et)
         N, _ = shape_functions(et, pts)
-        recovered = np.einsum("qa,eac->eqc", N, result.nodal_stress[er.block.connectivity])
+        conn = er.block.connectivity
+        if result.material_stress is None:
+            nodal = result.nodal_stress[conn]
+        else:                             # recover within each element's own material (no smearing at bonds)
+            nodal = result.material_stress[er.material_indices()[:, None], conn]
+        recovered = np.einsum("qa,eac->eqc", N, nodal)
         diff = recovered - er.stress
         if result.plane == "strain":      # sig_zz is not an independent unknown in plane strain
             diff[..., 2] = 0.0

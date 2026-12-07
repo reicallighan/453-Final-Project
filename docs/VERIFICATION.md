@@ -19,7 +19,7 @@ model is not changed. The test suite runs them too ([tests/test_verification.py]
 
 Material: ASTM A36 steel (E = 200 000 MPa, ν = 0.26, ρ = 7850 kg/m³, α = 11.7·10⁻⁶ /K), except
 the two-material case.
-Quadratic elements unless noted. fea 0.2.0, Gmsh 4.15.2.
+Quadratic elements unless noted. fea 0.3.0, Gmsh 4.15.2.
 
 | Case | Quantity | Expected | FEA | Unit | Error % | Limit % | Reference |
 |---|---|---:|---:|---|---:|---:|---|

@@ -1,5 +1,6 @@
 """Several materials in one model, result export (CSV / ParaView) and "show the math"."""
 
+import codecs
 import importlib
 import xml.etree.ElementTree as ET
 
@@ -188,7 +189,8 @@ def test_export_csv_and_vtu(project, tmp_path):
 
     r = series_bar(project, order=2)
     csv = export_csv(r, tmp_path / "r.csv")
-    lines = csv.read_text(encoding="utf-8").splitlines()
+    assert csv.read_bytes().startswith(codecs.BOM_UTF8)          # BOM, for Excel
+    lines = csv.read_text(encoding="utf-8-sig").splitlines()
     header = lines[0].split(",")
     assert header[:4] == ["node", "x (mm)", "y (mm)", "z (mm)"]
     assert "von Mises stress (MPa)" in header and "Factor of safety" in header
@@ -356,3 +358,108 @@ def test_graph_has_a_yield_line_per_material(app, project):
         assert "factor of safety 2" in stiff["label"]
     finally:
         dlg.deleteLater()
+
+
+# ---------------------------------------------------------------------------- review fixes
+def test_unused_main_material_is_left_out(project):
+    """Every body has its own material: the main one (here without density) is not used, so
+    gravity works and the result lists only the materials in the model."""
+    project.new_shape("bonded_blocks")
+    project.add_fixture(2, faces_at(project, 0, 0.0))
+    project.set_material(Material("no density", E=1e5, nu=0.3, yield_strength=100))
+    project.assign_material([b.tag for b in project.bodies()], STIFF)
+    project.set_gravity(True, (0, 0, -1), 9.80665)
+    project.generate_mesh(MeshSettings(size=20, order=1))
+    r = project.solve()
+    assert r.materials == [STIFF] and r.material == STIFF
+    weight = STIFF.density * 100 * 40 * 20 * 1e-9 * 9.80665
+    assert float(r.reactions.sum(axis=0)[2]) == pytest.approx(weight, rel=1e-9)
+
+
+def test_stress_is_not_averaged_across_a_bond(project):
+    """Bending across a bond: each material keeps its own stress at the shared nodes."""
+    project.new_shape("bonded_blocks", length1=50, length2=50, width=40, height=20)
+    project.add_fixture(2, faces_at(project, 0, 0.0))
+    project.add_load("force", 2, faces_at(project, 0, 100.0), 2000.0, (0, 0, -1))
+    project.set_material(Material("A", E=70e3, nu=0.33, yield_strength=100))
+    project.assign_material([right_body(project)], Material("B", E=210e3, nu=0.28, yield_strength=250))
+    project.generate_mesh(MeshSettings(size=10, order=2))
+    r = project.solve()
+    bond = np.flatnonzero(np.abs(r.mesh.nodes[:, 0] - 50) < 1e-9)
+    vm_a, vm_b = (r.material_field("von Mises stress", i)[bond] for i in range(2))
+    assert not np.allclose(vm_a, vm_b, rtol=1e-3)                 # the stress jumps at the bond
+    np.testing.assert_allclose(r.von_mises[bond], np.maximum(vm_a, vm_b), rtol=1e-12)
+    fos = np.minimum(100 / vm_a, 250 / vm_b)
+    np.testing.assert_allclose(r.field("Factor of safety")[bond], fos, rtol=1e-12)
+    # away from the bond the fields are those of the one material there
+    a_only = np.setdiff1d(r.region_nodes()[0], bond)
+    np.testing.assert_allclose(r.von_mises[a_only], r.material_field("von Mises stress", 0)[a_only])
+
+
+def test_error_estimate_recovers_within_each_material(project):
+    from fea.adaptivity import zz_error
+
+    r = series_bar(project)                       # uniform stress in both: no error anywhere
+    est = zz_error(r)
+    assert est.relative_error < 1e-8
+
+
+def _open_geo(project, tmp_path, text):
+    path = tmp_path / "model.geo"
+    path.write_text('SetFactory("OpenCASCADE");\n' + text, encoding="utf-8")
+    project.open(path)
+
+
+def test_concentric_bodies_keep_their_materials(project, tmp_path):
+    """A disk in a ring has the same centre: bodies are told apart by their bounding box."""
+    _open_geo(project, tmp_path, "Disk(1) = {0, 0, 0, 10};\nDisk(2) = {0, 0, 0, 20};\n"
+                                 "BooleanFragments{ Surface{1, 2}; Delete; }{}\n")
+    bodies = project.bodies()
+    assert len(bodies) == 2 and len(project.body_pieces()) == 1
+    ring = max(bodies, key=lambda b: b.measure).tag
+    project.set_material(SOFT)
+    project.assign_material([ring], STIFF)
+    path = project.save_project(tmp_path / "ring.feaproj")
+    other = Project()
+    try:
+        other.open(path)
+        (ma,) = other.material_assignments
+        assert ma.tags == (max(other.bodies(), key=lambda b: b.measure).tag,)
+    finally:
+        other.close()
+
+
+def test_overlapping_and_separate_solids_are_reported(project, tmp_path):
+    _open_geo(project, tmp_path, "Rectangle(1) = {0, 0, 0, 20, 10};\nRectangle(2) = {15, 0, 0, 20, 10};\n")
+    assert len(project.bodies()) == 3                       # the overlap is a body of its own
+    assert "overlap" in project.load_note
+    assert any("overlap" in m for lvl, m in project.issues() if lvl == "warning")
+    _open_geo(project, tmp_path, "Rectangle(1) = {0, 0, 0, 20, 10};\nRectangle(2) = {30, 0, 0, 20, 10};\n")
+    assert project.load_note == "" and len(project.body_pieces()) == 2
+    assert any("2 separate pieces" in m for lvl, m in project.issues() if lvl == "warning")
+
+
+def test_report_matches_equal_materials(project):
+    from dataclasses import replace
+
+    from fea.gui import report
+
+    project.new_shape("bonded_blocks")
+    project.set_material(SOFT)
+    left, right = sorted(b.tag for b in project.bodies())
+    project.assign_material([left], STIFF)
+    project.assign_material([right], replace(STIFF))       # equal, but another object (as after a reload)
+    page = report.build_html(project)
+    assert f"<td>{left}, {right}</td>" in page
+
+
+def test_unit_change_keeps_the_exact_load(app):
+    from fea.gui.dialogs import UnitSpin
+
+    spin = UnitSpin(50.0, "force")
+    spin.set_unit("kip")
+    assert spin.model_value() == 50.0
+    spin.set_unit("N")
+    assert spin.model_value() == 50.0 and spin.value() == 50.0
+    spin.setValue(60.0)                                     # typed by the user
+    assert spin.model_value() == 60.0
