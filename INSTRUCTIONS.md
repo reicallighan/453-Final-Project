@@ -142,13 +142,20 @@ Fixtures are drawn in the view: blue cones (fixed), balls (roller), a pin throug
 
 Click **Add load** and pick one of these:
 
-| Type | Unit | Notes |
+| Type | Default unit | Notes |
 |---|---|---|
 | **Force** | N | Pick a direction (±X/±Y/±Z or a custom vector). **Total** shares the force over everything selected; **Per item** gives *each* selected face, edge or point the full force, the same as SolidWorks' "Per item". |
 | **Pressure** | MPa | Acts perpendicular to the surface. Positive pushes **into** the part. |
 | **Traction** | MPa | Force per area in a direction you choose. |
 | **Moment** | N·mm | Twists the selected faces (2D: edges) or points about an axis you choose (right-hand rule: thumb along the axis, fingers show the turn). In 2D it is about Z: **+Z** is counter-clockwise, **−Z** clockwise. The app spreads it over the selection as forces that add up to the moment and no net force. |
 | **Bearing load** | N | A pin or bolt pushing on a **round hole**: select the inside face(s) of the hole (2D: its edge) and the direction of the force (across the hole). Like SolidWorks' bearing load, the force is spread over the half of the hole facing the load as a cosine-shaped pressure: largest in line with the force, zero at the sides and on the back half. |
+
+**Units of a load.** The list next to **Magnitude** sets the unit you type the load in:
+N, kN, lbf or kip for forces and bearing loads; MPa, kPa, Pa, GPa, bar, psi or ksi for
+pressures and tractions; N·mm, N·m, kN·m, lbf·in, lbf·ft or kip·ft for moments. Changing the
+unit converts the number, so the load stays the same (2500 N becomes 2.5 kN); then type the
+value you want. The sidebar, reports and the project file show the load in the unit you chose,
+even after switching between SI and US units. It starts in the unit of the SI / US setting.
 
 **A force at any point of the part:** in the load dialog set **Apply to → A point anywhere
 on the part**, press **Pick on model** and click the spot in the 3D view (or type x, y, z in
@@ -215,6 +222,11 @@ convergence study **Stop**s after the mesh it is working on and keeps the finest
     for factor of safety, red means low safety. *Single hue* is a light-to-dark scale (two
     colours meeting at grey for results with + and − values, such as stress X). It stays
     readable for colour-blind readers and in black-and-white prints.
+  - **Yield strength on the legend:** for von Mises and Tresca stress, a black line across
+    the colour bar, labelled *Yield*, marks the material's yield strength. It only appears
+    when the stress goes past yield somewhere, and a red note below the bar then gives the
+    largest stress (*Max 282 MPa exceeds the yield strength 250 MPa*). Below yield, the note
+    gives the factor of safety instead.
   - **Min / max labels** marks where the shown result is largest and smallest on the part.
     The box at the top left gives both values and their x, y, z positions (undeformed, in mm).
   - **Deformed shape** draws the part bent, magnified by the "x" factor (exaggerated so you can
@@ -246,7 +258,9 @@ convergence study **Stop**s after the mesh it is working on and keeps the finest
 The graph cuts the part into slices along X, Y or Z and plots one value per slice. It opens on
 the largest displacement component along the part's longest direction, which for a beam is
 its deflection curve. Change **Show** for any other result, and **Per slice** for the
-largest magnitude, average, maximum or minimum in each slice. **Export CSV...** saves the
+largest magnitude, average, maximum or minimum in each slice. For von Mises and Tresca
+stress, a dashed red line shows the yield strength, and the legend says whether it is exceeded.
+(When the yield strength is far above the curve, only the legend shows it.) **Export CSV...** saves the
 numbers for Excel or a report; the toolbar zooms and saves the picture.
 
 ### 3.10 Mesh convergence (recommended before trusting a result)
@@ -287,13 +301,14 @@ closing or opening another model.
   to 4 digits: 5.735 mm in both. Peak stresses at the fixed end will not match, for the reason
   above.
 - **Factor of safety** = yield strength ÷ von Mises stress. Below 1 means yielding; the
-  sidebar marks it.
+  sidebar marks it, and the yield line appears on the colour bar.
 
 ## 5. Units
 
 **View → Units** switches between SI and US customary units. Every dialog, the sidebar, the
 results, probes, graphs and reports then use the chosen units, and the project file
 remembers them. (The model is always solved in SI; only what you see and type changes.)
+Loads can also be typed in other units (kN, kip, ksi, N·m, ...); see §3.5.
 
 | Quantity | SI (default) | US customary |
 |---|---|---|

@@ -179,6 +179,9 @@ class ModelViewer(QtWidgets.QWidget):
         self._anim_timer.setInterval(40)
         self._anim_timer.timeout.connect(self._anim_step)
         self._minmax_actors: list = []
+        self.yield_marker: dict | None = None     # yield strength shown on the colour bar (see _show_yield)
+        self._yield_line = None
+        self._yield_observer = None
         self.selection: tuple[int, list[int]] = (2, [])
         self._actors: dict[int, object] = {}
         self._datasets: dict[int, pv.PolyData] = {}
@@ -259,8 +262,13 @@ class ModelViewer(QtWidgets.QWidget):
     def _clear_result_decorations(self) -> None:
         # add_point_labels(name="minmax") registers "minmax-labels" and "minmax-points"
         for name in ("deform", "hint", "minmax-labels", "minmax-points", "minmax_text", "pick_marker",
-                     "probes-labels", "probes-points", "section_text"):
+                     "probes-labels", "probes-points", "section_text", "yield_line", "yield_note"):
             self.plotter.remove_actor(name)
+        if self._yield_observer is not None:
+            self.plotter.renderer.RemoveObserver(self._yield_observer)
+            self._yield_observer = None
+        self._yield_line = None
+        self.yield_marker = None
         for actor in self._minmax_actors:
             self.plotter.remove_actor(actor)
         self._minmax_actors = []
@@ -604,6 +612,8 @@ class ModelViewer(QtWidgets.QWidget):
         self._result_field = field
         cmap, clim = result_style(field, values, colors)
         title = f"{field}" + (f" ({unit})" if unit else "")
+        yield_value = self._yield_value(result, field)
+        on_bar = yield_value is not None and clim[0] <= yield_value <= clim[1]
         shown = pv.PolyData(pts, faces=cells)
         probe_nodes = None
         if section is not None and mesh.dim == 3:
@@ -633,6 +643,7 @@ class ModelViewer(QtWidgets.QWidget):
                               nan_color="#bbbbbb", interpolate_before_map=True,
                               # flat 2D: no shading, so colours match the scale bar exactly
                               lighting=mesh.dim == 3, ambient=0.35 if mesh.dim == 3 else 0.0,
+                              annotations={yield_value: f"Yield {yield_value:.3g}"} if on_bar else None,
                               scalar_bar_args=dict(title=title, color="#30343b", vertical=True,
                                                    position_x=0.86, position_y=0.12, height=0.7, width=0.05,
                                                    fmt="%.3g", n_labels=6, title_font_size=12,
@@ -643,6 +654,8 @@ class ModelViewer(QtWidgets.QWidget):
                 non_manifold_edges=False, feature_angle=30)
             self.plotter.add_mesh(outline, color="#9aa0a8", line_width=1.0, name="undeformed",
                                   reset_camera=False)
+        if yield_value is not None:
+            self._show_yield(yield_value, values, clim, title, unit, on_bar)
         surface_nodes = np.unique(np.concatenate([b.connectivity.ravel() for b in blocks]))
         if probe_nodes is None:
             probe_nodes = surface_nodes
@@ -668,6 +681,95 @@ class ModelViewer(QtWidgets.QWidget):
             self.reset_view()
         self.plotter.render()
         return scale
+
+    # ------------------------------------------------------------------ yield strength
+    YIELD_FIELDS = ("von Mises stress", "Tresca stress")
+
+    @staticmethod
+    def _yield_value(result, field: str) -> float | None:
+        """Yield strength in display units if ``field`` is compared with it, else None."""
+        if field not in ModelViewer.YIELD_FIELDS:
+            return None
+        sy = getattr(getattr(result, "material", None), "yield_strength", None)
+        return float(units.to_display(sy, "stress")) if sy else None
+
+    def _show_yield(self, sy: float, values, clim, title: str, unit: str, on_bar: bool) -> None:
+        """Mark the yield strength on the colour bar (SolidWorks style) and say whether the
+        largest stress goes past it. The line is only on the bar when the stress range reaches
+        the yield strength, i.e. when the part yields somewhere."""
+        finite = values[np.isfinite(values)]
+        vmax = float(finite.max()) if finite.size else 0.0
+        exceeded = vmax > sy
+        u = f" {unit}" if unit else ""
+        if exceeded:
+            text, color = f"Max {vmax:.4g}{u} exceeds the yield strength {sy:.4g}{u}", "#c62828"
+        else:
+            fos = f" (factor of safety {sy / vmax:.3g})" if vmax > 0 else ""
+            text, color = f"Below the yield strength {sy:.4g}{u}{fos}", "#30343b"
+        note = self.plotter.add_text(text, position=(0.985, 0.065), viewport=True, font_size=9, color=color,
+                                     name="yield_note")
+        note.GetTextProperty().SetJustificationToRight()
+        self.yield_marker = {"value": sy, "max": vmax, "exceeded": exceeded, "on_bar": on_bar, "text": text}
+        if not on_bar:
+            return
+        from vtkmodules.vtkCommonCore import vtkPoints
+        from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+        from vtkmodules.vtkRenderingCore import vtkActor2D, vtkCoordinate, vtkPolyDataMapper2D
+
+        points = vtkPoints()
+        points.SetNumberOfPoints(2)
+        lines = vtkCellArray()
+        lines.InsertNextCell(2, [0, 1])
+        poly = vtkPolyData()
+        poly.SetPoints(points)
+        poly.SetLines(lines)
+        coord = vtkCoordinate()
+        coord.SetCoordinateSystemToDisplay()
+        mapper = vtkPolyDataMapper2D()
+        mapper.SetInputData(poly)
+        mapper.SetTransformCoordinate(coord)
+        line = vtkActor2D()
+        line.SetMapper(mapper)
+        line.GetProperty().SetColor(0.07, 0.07, 0.07)
+        line.GetProperty().SetLineWidth(3)
+        line.SetVisibility(False)                     # until the bar's place on screen is known
+        self.plotter.add_actor(line, name="yield_line", reset_camera=False)
+        self._yield_line = (line, points, poly, title, float(clim[0]), float(clim[1]), sy)
+        self._yield_observer = self.plotter.renderer.AddObserver("EndEvent", self._place_yield_line)
+
+    def yield_line_points(self):
+        """Display coordinates (x0, y, x1) of the yield line on the colour bar, or None."""
+        if self._yield_line is None or not self._yield_line[0].GetVisibility():
+            return None
+        pts = self._yield_line[1]
+        (x0, y, _), (x1, _, _) = pts.GetPoint(0), pts.GetPoint(1)
+        return x0, y, x1
+
+    def _place_yield_line(self, *_args) -> None:
+        """After each render: put the line across the colour bar at the yield strength (the bar
+        moves and resizes with the window, and its place is only known once it is drawn)."""
+        if self._yield_line is None:
+            return
+        line, points, poly, title, lo, hi, sy = self._yield_line
+        bars = self.plotter.scalar_bars
+        if title not in bars:
+            return
+        bar = bars[title]
+        rect = [0, 0, 0, 0]
+        bar.GetScalarBarRect(rect, self.plotter.renderer)
+        x, y, w, h = rect
+        if w <= 0 or h <= 0:
+            return
+        yv = y + (sy - lo) / (hi - lo) * h if hi > lo else y + h
+        new = ((x - 5, yv, 0.0), (x + w + 5, yv, 0.0))
+        if line.GetVisibility() and points.GetPoint(0) == new[0] and points.GetPoint(1) == new[1]:
+            return
+        points.SetPoint(0, *new[0])
+        points.SetPoint(1, *new[1])
+        points.Modified()
+        poly.Modified()
+        line.SetVisibility(True)
+        QtCore.QTimer.singleShot(0, self.plotter.render)     # draw it in its new place
 
     # ------------------------------------------------------------------ animation
     ANIMATION_PERIOD = 2.0           # seconds for undeformed -> deformed -> undeformed

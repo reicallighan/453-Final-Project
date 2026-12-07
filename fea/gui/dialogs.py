@@ -7,6 +7,7 @@ N and MPa to the project.
 
 from __future__ import annotations
 
+import math
 import warnings
 
 import numpy as np
@@ -40,29 +41,57 @@ def _spin(value: float, *, minimum: float = -1e12, maximum: float = 1e12, decima
 
 
 class UnitSpin(QtWidgets.QDoubleSpinBox):
-    """Spin box that shows a model value (mm, N, MPa, ...) in the current display units."""
+    """Spin box that shows a model value (mm, N, MPa, ...) in the current display units, or in
+    a unit chosen with :meth:`set_unit` (kN, ksi, ...; see :data:`units.LOAD_UNITS`)."""
 
     def __init__(self, value: float, quantity: str, *, minimum: float = -1e12, maximum: float = 1e12,
                  decimals: int = 4) -> None:
         super().__init__()
         self.setRange(minimum, maximum)
         self.setDecimals(decimals)
+        self._decimals = decimals
         self.setKeyboardTracking(False)
         self.setMinimumWidth(130)
+        self.quantity = None
+        self.unit: str | None = None          # None: the SI / US system's unit
         self.set_quantity(quantity)
         self.set_model_value(value)
 
     def set_quantity(self, quantity: str) -> None:
         """Change what the number is (the typed number stays, the unit label follows)."""
+        if quantity != self.quantity:
+            self.unit = None
         self.quantity = quantity
-        u = units.unit(quantity)
+        self._update_suffix()
+
+    def set_unit(self, name: str | None) -> None:
+        """Show the value in another unit; the value itself (in model units) stays the same."""
+        value = self.model_value()
+        self.unit = None if not name or name == units.unit(self.quantity) else name
+        self._update_suffix()
+        # enough decimals to keep 6 significant digits (50 N must not become 0.0001 kip), but no
+        # more than the number needs (8 kN, not 8.000000 kN)
+        shown = abs(float(units.to_unit(value, self.quantity, self.unit)))
+        need = 0
+        if shown > 0:
+            places = int(min(10, max(0, 5 - math.floor(math.log10(shown)))))
+            text = f"{shown:.{places}f}".rstrip("0")
+            need = len(text.split(".")[1]) if "." in text else 0
+        self.setDecimals(int(min(10, max(self._decimals, need))))
+        self.set_model_value(value)
+
+    def shown_unit(self) -> str:
+        return self.unit or units.unit(self.quantity)
+
+    def _update_suffix(self) -> None:
+        u = self.shown_unit()
         self.setSuffix(f" {u}" if u else "")
 
     def model_value(self) -> float:
-        return float(units.from_display(self.value(), self.quantity))
+        return float(units.from_unit(self.value(), self.quantity, self.unit))
 
     def set_model_value(self, value: float) -> None:
-        self.setValue(float(units.to_display(value, self.quantity)))
+        self.setValue(float(units.to_unit(value, self.quantity, self.unit)))
 
 
 # ---------------------------------------------------------------------------
@@ -376,6 +405,16 @@ class LoadDialog(_ItemDialog):
             self.kind.addItem(label, key)
         self.magnitude = UnitSpin(load.magnitude if load else units.from_display(1000.0, "force"),
                                   load.quantity if load else "force")
+        self.magnitude_unit = QtWidgets.QComboBox()
+        self.magnitude_unit.setToolTip("Unit to type the magnitude in. Changing it converts the number, "
+                                       "so the load stays the same.")
+        self.magnitude_unit.currentTextChanged.connect(self._unit_changed)
+        magnitude_row = QtWidgets.QHBoxLayout()
+        magnitude_row.setContentsMargins(0, 0, 0, 0)
+        magnitude_row.addWidget(self.magnitude, 1)
+        magnitude_row.addWidget(self.magnitude_unit)
+        self.magnitude_widget = QtWidgets.QWidget()
+        self.magnitude_widget.setLayout(magnitude_row)
         self.direction = QtWidgets.QComboBox()
         for label, vec in self.DIRECTIONS:
             if project.ndim == 2 and vec is not None and vec[2] != 0:
@@ -415,7 +454,7 @@ class LoadDialog(_ItemDialog):
         self.loc_widget.setLayout(loc_row)
         self.form.addRow("Name", self.name)
         self.form.addRow("Type", self.kind)
-        self.form.addRow("Magnitude", self.magnitude)
+        self.form.addRow("Magnitude", self.magnitude_widget)
         self.form.addRow("Force is", self.distribution)
         self.form.addRow("Direction", self.direction)
         self.form.addRow("", self.custom_widget)
@@ -437,6 +476,8 @@ class LoadDialog(_ItemDialog):
         else:
             self.direction.setCurrentIndex(self.direction.findText("-Y" if project.ndim == 2 else "-Z"))
         self._kind_changed()
+        if load and load.display_unit:
+            self.set_magnitude_unit(load.display_unit)
         self._direction_changed()
         self._where_changed()
         if load and load.location is None:
@@ -485,9 +526,10 @@ class LoadDialog(_ItemDialog):
         self.direction.blockSignals(False)
         self._update_custom_row()
         self.magnitude.set_quantity({"force": "force", "bearing": "force", "moment": "moment"}.get(kind, "stress"))
+        self._fill_units()
         boundary = DIM_NAMES[self.project.model_dim - 1].lower() + "s"
         texts = {
-            "force": f"Force in {units.unit('force')}. 'Total': spread uniformly over the selected {boundary} "
+            "force": f"Force. 'Total': spread uniformly over the selected {boundary} "
                      "or split equally between points. 'Per item': every selected item gets the full force.",
             "pressure": f"Pressure on {boundary}, acting normal to the surface. Positive pushes into "
                         "the part, negative pulls (suction).",
@@ -542,6 +584,27 @@ class LoadDialog(_ItemDialog):
     def _direction_changed(self) -> None:
         self._update_custom_row()
 
+    def _fill_units(self) -> None:
+        """The units of the current kind of load, with the magnitude's unit selected."""
+        self.magnitude_unit.blockSignals(True)
+        self.magnitude_unit.clear()
+        self.magnitude_unit.addItems(units.unit_choices(self.magnitude.quantity))
+        self.magnitude_unit.setCurrentText(self.magnitude.shown_unit())
+        self.magnitude_unit.blockSignals(False)
+
+    def _unit_changed(self, name: str) -> None:
+        if name:
+            self.magnitude.set_unit(name)
+
+    def set_magnitude_unit(self, name: str) -> None:
+        """Show the magnitude in ``name`` (kN, psi, ...), converting the number."""
+        self.magnitude.set_unit(name)
+        self._fill_units()
+
+    def _display_unit(self) -> str:
+        """The unit to keep with the load: "" when it is the SI / US system's own unit."""
+        return self.magnitude.unit or ""
+
     def _update_custom_row(self) -> None:
         show = self.kind.currentData() != "pressure" and self.direction.currentData() is None
         self.form.setRowVisible(self.custom_widget, show)
@@ -555,13 +618,14 @@ class LoadDialog(_ItemDialog):
         if kind == "force" and self.where.currentData() == "location":
             loc = tuple(s_.model_value() for s_ in self.loc)
             return self.project.make_load("force", -1, (), self.magnitude.model_value(), vec, name,
-                                          location=loc), self.old
+                                          location=loc, display_unit=self._display_unit()), self.old
         checked = self.picker.checked()
         if not checked or not checked[1]:
             raise ValueError(_nothing_selected(self.picker.dims))
         return self.project.make_load(kind, checked[0], checked[1], self.magnitude.model_value(),
                                       None if kind == "pressure" else vec, name,
-                                      self.distribution.currentData()), self.old
+                                      self.distribution.currentData(),
+                                      display_unit=self._display_unit()), self.old
 
 
 class SplitLineDialog(_ItemDialog):
@@ -1418,9 +1482,10 @@ class GraphDialog(QtWidgets.QDialog):
         self.figure.clear()
         ax = self.figure.add_subplot(111)
         ax.plot(pos, val, color=series, linewidth=2, marker="o", markersize=4.5,
-                markeredgecolor="white", markeredgewidth=0.8)
+                markeredgecolor="white", markeredgewidth=0.8, label=q)
         if val.size and val.min() < 0 < val.max():
             ax.axhline(0, color=muted, linewidth=0.8)
+        self.yield_state = self._draw_yield(ax, q, val, unit)
         ax.set_title(f"{q} along {axis}", loc="left", fontsize=11, color=ink)
         ax.set_xlabel(f"position {axis} ({units.unit('length')})", fontsize=9, color=muted)
         ax.set_ylabel(f"{q}" + (f" ({unit})" if unit else ""), fontsize=9, color=muted)
@@ -1437,6 +1502,32 @@ class GraphDialog(QtWidgets.QDialog):
         self.canvas.draw_idle()
         self.note.setText(f"Each point is one of {self.slices.value()} slices along {axis}; the value is the "
                           f"{self.stat.currentText().lower()} of the nodes in that slice.")
+
+    def _draw_yield(self, ax, q: str, val: np.ndarray, unit: str) -> dict | None:
+        """Yield strength as a dashed line with a legend entry, for von Mises and Tresca stress.
+
+        A yield strength far above the curve would squash it, so then only the legend says it.
+        """
+        sy = getattr(getattr(self.result, "material", None), "yield_strength", None)
+        if q not in ("von Mises stress", "Tresca stress") or not sy or not val.size:
+            return None
+        sy = float(units.to_display(sy, "stress"))
+        vmax = float(np.max(val))
+        exceeded = vmax > sy
+        u = f" {unit}" if unit else ""
+        if exceeded:
+            label = f"Yield strength {sy:.4g}{u}: exceeded (max {vmax:.4g}{u})"
+        else:
+            label = f"Yield strength {sy:.4g}{u}: not reached" + (f" (factor of safety {sy / vmax:.3g})"
+                                                                  if vmax > 0 else "")
+        drawn = sy <= 1.5 * max(vmax, 0.0)
+        style = dict(color="#c62828", linestyle="--", linewidth=1.5, label=label)
+        if drawn:
+            ax.axhline(sy, **style)
+        else:
+            ax.plot([], [], **style)                      # legend entry only
+        ax.legend(loc="best", fontsize=8.5, frameon=False)
+        return {"value": sy, "max": vmax, "exceeded": exceeded, "drawn": drawn, "label": label}
 
     def _export(self) -> None:
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export graph data", "graph.csv", "CSV (*.csv)")

@@ -193,6 +193,8 @@ class Load:
     kind "bearing": force (N) of a pin or bolt pushing on a round hole along ``direction``
     (perpendicular to the hole axis), spread as a pressure p0 cos(theta) over the half of the hole
     facing the load (zero on the other half), scaled so the resultant is exactly the force.
+    ``display_unit``: the unit the user typed the magnitude in ("kN", "ksi", ...), used to show
+    it; "" follows the SI / US setting. The magnitude itself is always in N, MPa or N mm.
     """
 
     name: str
@@ -203,6 +205,7 @@ class Load:
     direction: tuple[float, float, float] | None = None
     distribution: str = "total"      # forces only: "total" or "per_item"
     location: tuple[float, float, float] | None = None
+    display_unit: str = ""
 
     @property
     def per_item(self) -> bool:
@@ -232,7 +235,7 @@ class Load:
 
     def describe(self) -> str:
         """Text for the sidebar, in the current display units."""
-        mag = units.fmt(self.magnitude, self.quantity, 6)
+        mag = units.fmt_unit(self.magnitude, self.quantity, self.display_unit, 6)
         if self.location is not None:
             at = ", ".join(f"{units.to_display(v, 'length'):.4g}" for v in self.location)
             return f"Force {mag} {_direction_text(self.direction)} at point ({at})"
@@ -245,7 +248,7 @@ class Load:
             return f"Bearing load {mag} {_direction_text(self.direction)} on hole {where}"
         text = f"{self.kind.capitalize()} {mag} {_direction_text(self.direction)}"
         if self.per_item and len(self.tags) > 1:
-            text += f" per item (total {units.fmt(self.total_magnitude, 'force', 6)})"
+            text += f" per item (total {units.fmt_unit(self.total_magnitude, 'force', self.display_unit, 6)})"
         return f"{text} on {where}"
 
 
@@ -850,10 +853,17 @@ class Project:
 
     def make_load(self, kind: str, dim: int, tags, magnitude: float,
                   direction=None, name: str | None = None, distribution: str = "total",
-                  location=None) -> Load:
+                  location=None, display_unit: str = "") -> Load:
+        """A validated load (not added to the model). ``magnitude`` is in N, MPa or N mm;
+        ``display_unit`` is only the unit to show it in ("kN", "psi", ...; "": the SI / US one)."""
         kind = kind.lower()
         if kind not in ("force", "pressure", "traction", "moment", "bearing"):
             raise ValueError(f"unknown load type {kind!r}")
+        quantity = {"force": "force", "bearing": "force", "moment": "moment"}.get(kind, "stress")
+        display_unit = display_unit or ""
+        if display_unit and display_unit not in units.LOAD_UNITS[quantity]:
+            raise ValueError(f"{display_unit!r} is not a unit of {quantity}; use one of "
+                             + ", ".join(units.LOAD_UNITS[quantity]))
         if kind == "bearing" and location is not None:
             raise ValueError("a bearing load acts on a round hole, not at a point")
         if location is not None:
@@ -867,7 +877,7 @@ class Project:
                 raise ValueError(f"the point ({', '.join(f'{v:.4g}' for v in loc)}) is outside the part")
             magnitude, direction = self._load_direction("force", magnitude, direction)
             return Load(name or self._next_name("load", "Load"), "force", -1, (), magnitude, direction,
-                        "total", tuple(float(v) for v in loc))
+                        "total", tuple(float(v) for v in loc), display_unit)
         distribution = distribution.lower().replace(" ", "_").replace("-", "_")
         if distribution not in ("total", "per_item"):
             raise ValueError("distribution must be 'total' or 'per_item'")
@@ -887,7 +897,7 @@ class Project:
                                  "hole axis")
             direction = tuple(float(x) for x in d / np.linalg.norm(d))
         return Load(name or self._next_name("load", "Load"), kind, dim, tags, magnitude, direction,
-                    distribution)
+                    distribution, display_unit=display_unit)
 
     def _load_direction(self, kind: str, magnitude: float, direction):
         """Validated (magnitude, unit direction) of a load; forces keep a positive magnitude."""
@@ -926,20 +936,23 @@ class Project:
         return magnitude, direction
 
     def add_load(self, kind: str, dim: int, tags, magnitude: float, direction=None,
-                 name: str | None = None, distribution: str = "total") -> Load:
+                 name: str | None = None, distribution: str = "total", display_unit: str = "") -> Load:
         """Add a force (N), pressure (MPa) or traction (MPa) load on entities.
 
         For forces, ``distribution`` is ``"total"`` (magnitude shared by the selection) or
         ``"per_item"`` (each selected point/edge/face gets the full magnitude).
         """
-        load = self.make_load(kind, dim, tags, magnitude, direction, name, distribution)
+        load = self.make_load(kind, dim, tags, magnitude, direction, name, distribution,
+                              display_unit=display_unit)
         self.loads.append(load)
         self._changed()
         return load
 
-    def add_point_load(self, location, magnitude: float, direction, name: str | None = None) -> Load:
+    def add_point_load(self, location, magnitude: float, direction, name: str | None = None,
+                       display_unit: str = "") -> Load:
         """Force (N) at any point of the part (applied at the nearest mesh node)."""
-        load = self.make_load("force", -1, (), magnitude, direction, name, location=location)
+        load = self.make_load("force", -1, (), magnitude, direction, name, location=location,
+                              display_unit=display_unit)
         self.loads.append(load)
         self._changed()
         return load

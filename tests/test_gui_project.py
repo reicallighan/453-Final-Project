@@ -1184,3 +1184,45 @@ def test_saved_mesh_that_does_not_fit_is_dropped(project, tmp_path):
         assert len(other.display_data().faces)                    # the preview is back
     finally:
         other.close()
+
+
+def test_load_units(project, tmp_path):
+    """A load can be typed in kN, ksi, N·m, ...: it is stored in N / MPa / N·mm and shown in its unit."""
+    from fea.gui import units
+
+    assert units.unit_choices("force")[0] == "N" and "kip" in units.unit_choices("force")
+    assert units.from_unit(2, "force", "kN") == 2000
+    assert units.from_unit(1, "stress", "ksi") == pytest.approx(6.894757293168)
+    assert units.from_unit(1, "moment", "lbf·ft") == pytest.approx(1355.8179483, rel=1e-9)
+    assert units.to_unit(1000, "force", None) == 1000            # None: the SI / US unit
+    units.set_system("US")
+    try:
+        assert units.unit_choices("stress")[0] == "psi"
+        assert units.to_unit(4.4482216152605, "force", None) == pytest.approx(1.0)
+    finally:
+        units.set_system("SI")
+
+    project.new_shape("box", length=100, width=40, height=20)
+    end = faces_at(project, 0, 100.0)
+    ld = project.add_load("force", 2, end, units.from_unit(8, "force", "kN"), (0, 0, -1), display_unit="kN")
+    assert ld.magnitude == 8000 and ld.describe().startswith("Force 8 kN -Z")
+    p = project.add_load("pressure", 2, faces_at(project, 2, 20.0), units.from_unit(0.5, "stress", "ksi"),
+                         display_unit="ksi")
+    assert p.magnitude == pytest.approx(3.4473786) and "0.5 ksi" in p.describe()
+    units.set_system("US")                     # a chosen unit stays when the system changes
+    try:
+        assert "8 kN" in ld.describe()
+    finally:
+        units.set_system("SI")
+    with pytest.raises(ValueError, match="not a unit of force"):
+        project.make_load("force", 2, end, 1.0, (0, 0, -1), display_unit="ksi")
+
+    path = project.save_project(tmp_path / "units")
+    other = Project()
+    try:
+        other.open(path)
+        assert [x.display_unit for x in other.loads] == ["kN", "ksi"]
+        assert [x.describe() for x in other.loads] == [x.describe() for x in project.loads]
+        assert other.loads[0].magnitude == 8000
+    finally:
+        other.close()

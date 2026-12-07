@@ -912,3 +912,87 @@ def test_dialogs_fit_their_content(window, app):
         for c in range(t.columnCount() - 1):                  # the last column stretches
             assert t.columnWidth(c) >= t.sizeHintForColumn(c) + 12, (type(d).__name__, c)
         d.close()
+
+
+def test_load_dialog_units(window, app):
+    p = window.project
+    p.new_shape("box", length=100, width=40, height=20)
+    window._after_model_loaded()
+    end = [e.tag for e in p.entities(2) if abs(e.centroid[0] - 100) < 1e-6]
+    window.add_load()
+    dlg = window._open_dialog
+    assert dlg.magnitude_unit.currentText() == "N" and dlg.magnitude_unit.findText("kN") >= 0
+    dlg.magnitude.setValue(2500)
+    dlg.magnitude_unit.setCurrentText("kN")                  # converts: the load stays 2500 N
+    assert dlg.magnitude.value() == pytest.approx(2.5) and dlg.magnitude.suffix() == " kN"
+    dlg.magnitude.setValue(4)                                # 4 kN
+    dlg.picker.set_checked(2, end)
+    dlg._submit()
+    app.processEvents()
+    ld = p.loads[-1]
+    assert ld.magnitude == pytest.approx(4000) and ld.display_unit == "kN"
+    assert "4 kN" in ld.describe()
+
+    window.add_load(ld)                                      # editing shows it in kN again
+    dlg = window._open_dialog
+    assert dlg.magnitude_unit.currentText() == "kN" and dlg.magnitude.value() == pytest.approx(4)
+    dlg.kind.setCurrentIndex(dlg.kind.findData("pressure"))  # another quantity: its own units
+    assert dlg.magnitude_unit.currentText() == "MPa" and dlg.magnitude_unit.findText("psi") >= 0
+    dlg.magnitude_unit.setCurrentText("kPa")
+    dlg.magnitude.setValue(250)
+    dlg._submit()
+    app.processEvents()
+    ld = p.loads[-1]
+    assert ld.kind == "pressure" and ld.magnitude == pytest.approx(0.25) and ld.display_unit == "kPa"
+
+
+def test_yield_strength_on_the_legend(window, app):
+    from fea.gui.dialogs import GraphDialog
+
+    p = window.project
+    p.new_shape("box", length=100, width=40, height=20)
+    window._after_model_loaded()
+    faces = {e.tag: e.centroid for e in p.entities(2)}
+    p.add_fixture(2, [t for t, c in faces.items() if abs(c[0]) < 1e-6])
+    p.add_load("force", 2, [t for t, c in faces.items() if abs(c[0] - 100) < 1e-6], 8000, (0, 0, -1))
+    p.set_material(get_material("A36"))                     # yield strength 250 MPa
+    p.generate_mesh(MeshSettings(size=8.0))
+    p.solve()
+    window._show_new_result(p.result)
+    window.field_combo.setCurrentText("von Mises stress")
+    for _ in range(5):
+        app.processEvents()
+    v = window.viewer
+    marker = v.yield_marker
+    assert marker["value"] == 250 and marker["exceeded"] and marker["on_bar"]
+    assert marker["max"] > 250 and "exceeds the yield strength" in marker["text"]
+    x0, y, x1 = v.yield_line_points()                       # across the colour bar, at 250 MPa
+    bar = v.plotter.scalar_bars["von Mises stress (MPa)"]
+    rect = [0, 0, 0, 0]
+    bar.GetScalarBarRect(rect, v.plotter.renderer)
+    lo, hi = float(p.result.von_mises.min()), float(p.result.von_mises.max())
+    assert x0 < rect[0] and x1 > rect[0] + rect[2]
+    assert y == pytest.approx(rect[1] + (250 - lo) / (hi - lo) * rect[3], abs=1.0)
+
+    graph = GraphDialog(p.result, window)
+    graph.quantity.setCurrentText("von Mises stress")
+    assert graph.yield_state["exceeded"] and graph.yield_state["drawn"]
+    labels = [t.get_text() for t in graph.figure.axes[0].get_legend().get_texts()]
+    assert any(t.startswith("Yield strength 250 MPa: exceeded") for t in labels)
+    graph.quantity.setCurrentText("Displacement Z")          # not a stress: no yield line
+    assert graph.yield_state is None
+    graph.close()
+
+    window.field_combo.setCurrentText("Stress XX")           # components are not compared with yield
+    app.processEvents()
+    assert v.yield_marker is None and v.yield_line_points() is None
+
+    p.loads[0] = p.make_load("force", 2, p.loads[0].tags, 1000, (0, 0, -1))
+    p._changed()
+    p.solve()
+    window._show_new_result(p.result)
+    window.field_combo.setCurrentText("von Mises stress")
+    app.processEvents()
+    marker = v.yield_marker
+    assert not marker["exceeded"] and not marker["on_bar"] and v.yield_line_points() is None
+    assert "factor of safety" in marker["text"]

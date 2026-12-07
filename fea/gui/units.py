@@ -15,7 +15,8 @@ project; labels, the sidebar, results and reports show values in the display uni
 from __future__ import annotations
 
 __all__ = ["SYSTEMS", "QUANTITIES", "system", "set_system", "is_us", "factor", "unit", "to_display",
-           "from_display", "fmt", "field_quantity"]
+           "from_display", "fmt", "field_quantity", "LOAD_UNITS", "unit_choices", "to_unit", "from_unit",
+           "fmt_unit"]
 
 #: system key -> label shown in menus
 SYSTEMS = {"SI": "SI (mm, N, MPa)", "US": "US customary (in, lbf, psi)"}
@@ -36,6 +37,16 @@ _TABLE = {
     "none": ("", "", 1.0),
 }
 QUANTITIES = tuple(_TABLE)
+
+_LBF = 4.4482216152605          # N
+_PSI = 6894.757293168e-6        # MPa
+#: units a load can be typed in: quantity -> {unit: model value (N, MPa, N·mm) per 1 unit}
+LOAD_UNITS = {
+    "force": {"N": 1.0, "kN": 1e3, "lbf": _LBF, "kip": 1e3 * _LBF},
+    "stress": {"MPa": 1.0, "kPa": 1e-3, "Pa": 1e-6, "GPa": 1e3, "bar": 0.1, "psi": _PSI, "ksi": 1e3 * _PSI},
+    "moment": {"N·mm": 1.0, "N·m": 1e3, "kN·m": 1e6, "lbf·in": _LBF * 25.4, "lbf·ft": _LBF * 304.8,
+               "kip·ft": 1e3 * _LBF * 304.8},
+}
 
 _current = "SI"
 
@@ -92,3 +103,39 @@ def field_quantity(field: str) -> str:
     if field == "Factor of safety" or field.startswith("Strain"):
         return "none"
     return "stress"
+
+
+def unit_choices(quantity: str) -> list[str]:
+    """Units a value of this quantity can be typed in; the current system's unit comes first."""
+    choices = list(LOAD_UNITS.get(quantity, {}))
+    default = unit(quantity)
+    if default in choices:
+        choices.remove(default)
+    return [default] + choices
+
+
+def _per_unit(quantity: str, name: str | None) -> float:
+    """Model value per 1 ``name`` (None or "": the current system's unit)."""
+    if not name or name == unit(quantity):
+        return 1.0 / factor(quantity)
+    try:
+        return LOAD_UNITS[quantity][name]
+    except KeyError:
+        raise ValueError(f"unknown unit {name!r} for {quantity}") from None
+
+
+def to_unit(value, quantity: str, name: str | None):
+    """Model value -> value in the unit ``name`` (None: the current system's unit)."""
+    return value / _per_unit(quantity, name)
+
+
+def from_unit(value, quantity: str, name: str | None):
+    """Value in the unit ``name`` -> model value (N, MPa, N·mm)."""
+    return value * _per_unit(quantity, name)
+
+
+def fmt_unit(value: float, quantity: str, name: str | None, digits: int = 4) -> str:
+    """Like :func:`fmt`, in the unit ``name`` ('2 kN', '0.5 ksi'); None: the current system's unit."""
+    if not name:
+        return fmt(value, quantity, digits)
+    return f"{to_unit(float(value), quantity, name):.{digits}g} {name}"
