@@ -4,6 +4,8 @@ Stage 1: access to Gmsh and import of Gmsh meshes (:mod:`fea.mesh`).
 Stage 2: linear-elastic material library (:mod:`fea.materials`).
 Stage 3: supports and loads (:mod:`fea.boundary_conditions`).
 Stage 4: linear-elastic static solver (:mod:`fea.solver`, :mod:`fea.constitutive`, :mod:`fea.elements`).
+Also: mesh convergence (:mod:`fea.adaptivity`), verification benchmarks (:mod:`fea.verification`)
+and the desktop app (:mod:`fea.gui`).
 
 Example
 -------
@@ -14,7 +16,7 @@ Example
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .mesh import (
     ElementBlock,

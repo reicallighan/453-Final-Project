@@ -320,3 +320,131 @@ def test_compatibility_check_detects_incompatible_strain(monkeypatch):
     assert r.compatibility()["max_residual"] < 1e-6
     _analytic(monkeypatch, incompatible)
     assert r.compatibility()["max_residual"] > 1e-3
+
+
+# --------------------------------------------------------------------------- rollers, hinges and moments
+def rotated_block(angle_deg=30.0, L=10.0, W=2.0, H=3.0):
+    """Block rotated about z, with groups on its local x'=0, y'=0, z'=0 and x'=L faces."""
+    with gmsh_session() as g:
+        g.model.add("rb")
+        g.model.occ.addBox(0, 0, 0, L, W, H)
+        g.model.occ.synchronize()
+        boxes = {"left": (0, 0, 0, 0, W, H), "bottom": (0, 0, 0, L, 0, H),
+                 "back": (0, 0, 0, L, W, 0), "right": (L, 0, 0, L, W, H)}
+        tags = {name: _box_in(g, 2, *b) for name, b in boxes.items()}
+        g.model.occ.rotate([(3, 1)], 0, 0, 0, 0, 0, 1, np.radians(angle_deg))
+        g.model.occ.synchronize()
+        g.model.addPhysicalGroup(3, [1], name="solid")
+        for name, t in tags.items():
+            g.model.addPhysicalGroup(2, t, name=name)
+        g.option.setNumber("Mesh.MeshSizeMax", 1.5)
+        g.model.mesh.generate(3)
+        return from_gmsh_model()
+
+
+def test_rollers_on_tilted_faces_give_exact_uniaxial_tension():
+    """Rollers on three faces that are not aligned with x / y / z: exact uniaxial stress."""
+    a, sigma = np.radians(30.0), 50.0
+    mesh = rotated_block(30.0)
+    lc = LoadCase(mesh)
+    for name in ("left", "bottom", "back"):
+        assert lc.roller(name).kind == "roller"
+    ex = np.array([np.cos(a), np.sin(a), 0.0])
+    lc.distributed_load("right", traction=sigma * ex)
+    r = solve_static(lc, STEEL)
+    R = np.array([[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]])
+    xl = mesh.nodes @ R                                   # local coordinates (rows: R^T x)
+    E, nu = STEEL.E, STEEL.nu
+    u_local = np.column_stack([sigma / E * xl[:, 0], -nu * sigma / E * xl[:, 1], -nu * sigma / E * xl[:, 2]])
+    np.testing.assert_allclose(r.displacement, u_local @ R.T, atol=1e-12)
+    np.testing.assert_allclose(r.reactions.sum(axis=0), -r.applied.sum(axis=0), atol=1e-8)
+    # roller reactions push only along the face normals
+    left = mesh.group_nodes("left")
+    Rl = r.reactions[left]
+    np.testing.assert_allclose(Rl - np.outer(Rl @ ex, ex), 0, atol=1e-8)
+
+
+def link_with_hole(size=2.5):
+    """Bar 100 x 20 x 10 with a pin hole (r = 4) at x = 10; groups hole / end / solid."""
+    with gmsh_session() as g:
+        g.model.add("link")
+        bar = g.model.occ.addBox(0, 0, 0, 100, 20, 10)
+        hole = g.model.occ.addCylinder(10, 10, -1, 0, 0, 12, 4)
+        g.model.occ.cut([(3, bar)], [(3, hole)])
+        g.model.occ.synchronize()
+        g.model.addPhysicalGroup(3, [t for _, t in g.model.getEntities(3)], name="solid")
+        g.model.addPhysicalGroup(2, _box_in(g, 2, 6, 6, 0, 14, 14, 10), name="hole")
+        g.model.addPhysicalGroup(2, _box_in(g, 2, 100, 0, 0, 100, 20, 10), name="end")
+        g.option.setNumber("Mesh.MeshSizeMax", size)
+        g.model.mesh.generate(3)
+        g.model.mesh.setOrder(2)
+        return from_gmsh_model()
+
+
+@pytest.mark.filterwarnings("ignore:point load")
+def test_hinge_rotates_about_hole_axis():
+    mesh = link_with_hole()
+    lc = LoadCase(mesh)
+    hinge = lc.hinge("hole")
+    assert hinge.kind == "hinge" and "axis" in hinge.description
+    lc.roller("end")
+    lc.point_load((0.0, -500.0, 0.0), at=(70.0, 20.0, 5.0))
+    r = solve_static(lc, STEEL)
+    assert r.checks["global"] < 1e-9
+    hole = mesh.group_nodes("hole")
+    rel = mesh.nodes[hole] - (10.0, 10.0, 0.0)
+    radial = rel[:, :2] / np.linalg.norm(rel[:, :2], axis=1, keepdims=True)
+    u = r.displacement[hole]
+    scale = np.abs(r.displacement).max()
+    assert np.abs((u[:, :2] * radial).sum(axis=1)).max() < 1e-9 * scale    # no radial motion
+    assert np.abs(u[:, 2]).max() < 1e-9 * scale                            # no axial slide
+    # pin reactions are radial (+ axial): no moment about the pin axis
+    Rh = r.reactions[hole]
+    mz = (rel[:, 0] * Rh[:, 1] - rel[:, 1] * Rh[:, 0]).sum()
+    assert abs(mz) < 1e-6 * 500 * 60
+    # so the roller at the far end takes the whole moment of the load about the pin
+    end = mesh.group_nodes("end")
+    rel_end = mesh.nodes[end] - (10.0, 10.0, 0.0)
+    Re = r.reactions[end]
+    mz_end = (rel_end[:, 0] * Re[:, 1] - rel_end[:, 1] * Re[:, 0]).sum()
+    rel_all = mesh.nodes - (10.0, 10.0, 0.0)
+    mz_load = (rel_all[:, 0] * r.applied[:, 1] - rel_all[:, 1] * r.applied[:, 0]).sum()
+    assert mz_load == pytest.approx(-500 * 60, rel=0.02)          # load sits at the nearest node
+    assert mz_end == pytest.approx(-mz_load, rel=1e-6)
+
+
+@pytest.mark.filterwarnings("ignore:point load")
+def test_hinge_alone_cannot_hold_the_part():
+    mesh = link_with_hole(size=4.0)
+    lc = LoadCase(mesh)
+    lc.hinge("hole")
+    lc.point_load((0.0, -500.0, 0.0), at=(70.0, 20.0, 5.0))
+    with pytest.raises(SolverError):
+        solve_static(lc, STEEL)
+
+
+def test_hinge_needs_a_round_hole():
+    mesh = link_with_hole(size=4.0)
+    with pytest.raises(ValueError, match="round hole"):
+        LoadCase(mesh).hinge("end")
+
+
+def test_moment_gives_pure_bending():
+    L, W, H, M = 10.0, 2.0, 3.0, 2000.0
+    mesh = block(L, W, H, order=2)
+    lc = LoadCase(mesh)
+    lc.fix("left")
+    load = lc.moment("right", (0.0, 0.0, M))
+    np.testing.assert_allclose(load.forces.sum(axis=0), 0, atol=1e-9)        # a pure couple
+    np.testing.assert_allclose(lc.moment_of(load), (0, 0, M), rtol=1e-12, atol=1e-9 * M)
+    r = solve_static(lc, STEEL)
+    I = H * W**3 / 12
+    mid_top = (np.abs(mesh.nodes[:, 0] - L / 2) < 0.75) & (np.abs(mesh.nodes[:, 1] - W) < 1e-9)
+    assert mid_top.any()
+    np.testing.assert_allclose(r.nodal_stress[mid_top, 0], -M * (W / 2) / I, rtol=0.02)
+
+
+def test_moment_needs_two_points():
+    lc = LoadCase(rectangle())
+    with pytest.raises(ValueError, match="two separate points"):
+        lc.moment("corner", 5.0)

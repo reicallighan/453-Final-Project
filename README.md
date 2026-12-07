@@ -4,14 +4,16 @@
 
 A finite-element (FEA) solver written in Python for the MEGN453 final project.
 
-**Stage 1 (this code): access to [Gmsh](https://gmsh.info) and import of meshes.**
-You build the geometry and mesh in Gmsh (GUI, `.geo` script, STEP file or the Gmsh
-Python API), and `fea.mesh` turns it into plain NumPy arrays that the solver can use:
-node coordinates, element connectivity per element type, and named node / element
-sets ("physical groups") for boundary conditions and loads.
+It is a linear-elastic static solver for 2D (plane stress / plane strain) and 3D parts,
+with a desktop app to set up, mesh, solve and look at a model. Geometry and meshes come from
+[Gmsh](https://gmsh.info) (STEP, IGES, BREP, STL, `.geo` and `.msh` files, or SolidWorks parts
+on Windows). `fea.mesh` turns a Gmsh mesh into plain NumPy arrays: node coordinates,
+element connectivity per element type, and named node / element sets ("physical groups")
+for fixtures and loads. The solver, the convergence study and the verification benchmarks
+work on those arrays.
 
 ```
-geometry (.geo / .step / GUI / Python)  ->  Gmsh mesh  ->  fea.mesh.Mesh  ->  (solver: next stages)
+geometry (CAD / .geo / .msh)  ->  Gmsh mesh  ->  fea.mesh.Mesh  ->  LoadCase  ->  solve_static  ->  results
 ```
 
 Contents: [Setup](#setup-windows) · [**FEA app (GUI)**](#the-fea-app-gui) · [Accessing Gmsh](#accessing-gmsh) ·
@@ -19,7 +21,7 @@ Contents: [Setup](#setup-windows) · [**FEA app (GUI)**](#the-fea-app-gui) · [A
 [Data model](#data-model) · [Node ordering](#node-ordering) · [CLI](#command-line-reference) ·
 [Materials](#materials) · [Loads & BCs](#boundary-conditions-and-loads) · [Solver](#solver) ·
 [Examples](#examples) · [Tests](#running-the-tests) · [Gotchas](#gmsh-gotchas-read-this) ·
-[Next steps](#next-steps)
+[Status](#status)
 
 Full reference: [docs/mesh_import.md](docs/mesh_import.md).
 
@@ -48,7 +50,7 @@ python -m fea version
 ```
 
 ```
-fea     0.1.0
+fea     0.2.0
 gmsh    4.15.2
 numpy   2.5.5
 python  3.15.2  (...\.venv\Scripts\python.exe)
@@ -66,14 +68,17 @@ python -m fea app part.step            &REM open a model directly
 
 | Toolbar | What it does |
 |---|---|
-| **Open...** | STEP / IGES / BREP, SolidWorks `.sldprt`, STL, Gmsh `.geo` or `.msh` |
+| **Open...** | a saved project (`.feaproj`), STEP / IGES / BREP, SolidWorks `.sldprt`, STL, Gmsh `.geo` or `.msh` |
+| **Save** | the whole set-up (part, split lines, fixtures, loads, mesh controls, material, settings, units) in one `.feaproj` file; with *File → Save mesh and results in project files* also the mesh, and opening then solves it again. *File → Open recent* lists the last 8 files |
+| **‹ ›** | **Undo / Redo** (Ctrl+Z / Ctrl+Y) of any change to the set-up, also across split lines |
 | **New shape...** | rectangle or plate with hole (2D, x-y plane), box or cylinder (3D) |
 | **Select: Faces / Edges / Points** | what a click in the 3D view selects. Ctrl+click adds or removes, and clicking empty space clears |
-| **Add fixture** | fixed in all directions, or only in chosen directions (roller / slider) |
-| **Add load** | **Force** (N with a direction; **Total** = shared by the selection, **Per item** = each selected point/edge/face gets the full force, like SolidWorks), **Pressure** (MPa, normal to the surface, + pushes in) or **Traction** (MPa, with a direction) |
+| **Split line** | divide faces (2D: edges) with a **plane** or a **circle** so a fixture or load can act on part of a face, like a SolidWorks split line. Existing fixtures and loads follow the pieces; deleting or editing a split line rebuilds the geometry from before the first split |
+| **Add fixture** | **Fixed** in all directions or only in chosen X/Y/Z directions; **Roller / slider** (no motion through a face of any orientation, flat or curved, free to slide along it); **Pin / hinge** on a round hole (rotates about the hole's axis, optionally no sliding along it); **Enforced displacement** (chosen directions move by a set amount, the others are free) |
+| **Add load** | **Force** (N with a direction; **Total** = shared by the selection, **Per item** = each selected point/edge/face gets the full force, like SolidWorks), **Pressure** (MPa, normal to the surface, + pushes in), **Traction** (MPa, with a direction) **Moment** (N·mm about an axis; 2D: ±Z) or **Bearing load** (N, a pin pushing on a round hole: cosine pressure over the half facing the load, scaled to the exact force). A force can also act at **any point on the part**: click it in the view (*Pick on model*) or type x, y, z |
 | **Material library** | the built-in materials table (MPa / GPa / psi / ksi), add your own, assign one to the model |
-| **Mesh** | element size (automatic = half the part's typical section thickness, so about 2 elements through thin sections) and **quadratic elements by default**. Linear elements (tri3/quad4/tet4) are far too stiff in bending; the Checks panel and Solve warn about them and about too-coarse meshes |
-| **Solve** | static analysis; results view, sidebar summary and solver report |
+| **Mesh** | (*Model → Mesh control...* adds smaller elements on chosen points / edges / faces, growing to the normal size further away.) Element size (automatic = half the part's typical section thickness, so about 2 elements through thin sections) and **quadratic elements by default**. Linear elements (tri3/quad4/tet4) are far too stiff in bending; the Checks panel and Solve warn about them and about too-coarse meshes |
+| **Solve** | static analysis, optionally with gravity and a uniform **temperature change ΔT** (uses the material's thermal expansion α); results view, sidebar summary and solver report. Meshing, solving and convergence run in a background thread with a progress window (solves can be cancelled) |
 | **Convergence** | automatic mesh convergence study (adaptive or uniform refinement) with table and charts |
 
 The sidebar lists the model, material, fixtures, loads and mesh. Double-click an item to
@@ -82,8 +87,25 @@ edit it, press Delete to remove it, and select an item to highlight it in the vi
 Mouse in the 3D view: left-drag rotates, right-drag zooms, middle-drag pans, **R** resets
 the view.
 
+After solving, the **Results view** panel picks the field and its colours: **SolidWorks**
+(blue → green → red, the default) or **Single hue** (colour-blind safe). **Min / max labels**
+mark where the shown field is largest and smallest, with values and coordinates in the corner.
+**Graph...** plots any field along X, Y or Z (e.g. a beam's deflection curve), with CSV export.
+**Animate** swings the part between its undeformed and deformed shape.
+**Section** cuts a 3D part with an X / Y / Z plane to show the results inside; **Probe** reads
+the result where you click (nearest node; also von Mises, displacement and factor of safety);
+**Save: Picture... / Report...** export the view (PNG / JPG) and an analysis report (PDF or
+HTML: model, loads, mesh, peaks with locations, reactions per support, equilibrium checks).
+**View → Units** shows and takes every value in SI (mm, N, MPa) or US (in, lbf, psi).
+**Help → Verification benchmarks** solves problems with known answers and compares them with
+hand calculations ([docs/VERIFICATION.md](docs/VERIFICATION.md)).
+
 How it works: fixtures and loads are attached to the geometry's faces, edges and
-points. When you mesh, the app turns each one into a Gmsh physical group, so the mesh
+points. Split lines (`fea/gui/split_lines.py`) imprint the plane / circle on the selected
+OpenCASCADE faces with `occ.fragment`: the cut curves are found on a copy of the faces, then
+fragmented into the solid, so the faces split but the solid does not. Entity numbers change
+when the geometry changes, so fixtures and loads are moved by geometry: points on each new face
+are matched against the old surface triangulation (and the other way round, for merges). When you mesh, the app turns each one into a Gmsh physical group, so the mesh
 carries the node and element sets. `Project.build_load_case()` (in `fea/gui/project.py`)
 turns them into a `LoadCase` for the solver.
 
@@ -93,10 +115,31 @@ Notes:
   SolidWorks to export them to STEP in the background (about 10–60 s the first time; the
   result is cached and the original file is opened read-only). On a PC without SolidWorks, use
   *File > Save As > STEP AP214* in SolidWorks and open the `.step` file.
-- **STL** files are triangle meshes, not CAD. The app splits them into faces at sharp
-  edges (40°) so you can still pick faces, then re-meshes the inside.
-- **Units:** STEP / IGES / SolidWorks parts are read in millimetres. Everything else is
-  taken as millimetres too, with forces in N and pressures in MPa.
+- **STL** files are triangle meshes, not CAD, and store no units: the app asks for the unit
+  (mm, cm, m, in, showing the resulting size) and scales the part to mm. It splits them into
+  faces at sharp edges (40°) so you can still pick faces, then re-meshes the inside.
+- **`.msh` files with only the domain elements** (e.g. just the tetrahedra of a volume
+  physical group): `fea/gui/mesh_boundary.py` finds the boundary faces / edges of the mesh,
+  groups them into faces at 40° creases and adds them as discrete entities, keeping
+  quadratic elements, so fixtures and loads can be put on them.
+- **Units:** STEP / IGES / SolidWorks parts are read in millimetres. Everything else (except
+  STL, see above) is taken as millimetres too, with forces in N and pressures in MPa. The model and solver always
+  work in mm, N and MPa; `fea/gui/units.py` converts what the GUI shows and reads when US
+  units (in, lbf, psi) are chosen.
+- **Project files** (`fea/gui/project_file.py`): a zip with `project.json` and the part
+  (an OpenCASCADE BREP of the geometry before any split line, or the original STL / `.geo` /
+  `.msh`). Gmsh renumbers faces when it reads a file, so each fixture, load and mesh control
+  also stores a point on each of its entities and is re-attached by position on opening.
+  With *Save mesh and results*, `mesh.npz` holds the mesh per entity; on opening each piece
+  goes back on the entity its nodes lie on, and the model is solved again.
+- **Settings kept between runs** (recent files, unit system, the save-results option) use
+  `QSettings` (`fea/gui/app_settings.py`); set `FEA_APP_SETTINGS` to an `.ini` path to keep
+  them in a file instead (the tests do).
+- **Undo / redo** keeps snapshots of the set-up (`Project.undo()` / `redo()`). Split lines
+  change the face numbers, so undoing across one rebuilds that geometry and re-attaches the
+  items by position, like opening a project.
+- **Mesh controls** become Gmsh `Distance` + `Threshold` size fields (combined with `Min`, and
+  with the adaptive size field during a convergence study).
 - 2D models (x-y plane) have a thickness and a plane stress / strain setting: double-click
   the *Thickness* line in the sidebar.
 - The GUI needs `PySide6`, `pyvista`, `pyvistaqt` (and `pywin32` for `.sldprt`), all in
@@ -275,6 +318,7 @@ Details: [docs/mesh_import.md](docs/mesh_import.md#node-ordering).
 | `python -m fea gui [FILE]` | open the Gmsh GUI |
 | `python -m fea app [FILE]` | start the graphical FEA app |
 | `python -m fea materials [NAME] [--units GPa]` | list the material library (E, nu, G, yield strength) |
+| `python -m fea verify [--json \| --markdown]` | solve the verification benchmarks and compare with hand calculations (exit 1 if any fails) |
 | `python -m fea version` | print fea / gmsh / numpy / python versions |
 
 Options shared by `info`, `mesh` and `plot`:
@@ -319,18 +363,18 @@ print(material_table("ksi"))             # whole library as a table
 
 Built-in library (`python -m fea materials`), typical room-temperature values:
 
-| Material | E (MPa) | nu | G (MPa) | Yield (MPa) | Density (kg/m³) | Condition |
-|---|---:|---:|---:|---:|---:|---|
-| Structural Steel ASTM A36 | 200,000 | 0.26 | 79,365 | 250 | 7,850 | hot rolled |
-| Steel AISI 1018 | 205,000 | 0.29 | 79,457 | 370 | 7,870 | cold drawn |
-| Steel AISI 4140 | 205,000 | 0.29 | 79,457 | 417 | 7,850 | annealed |
-| Stainless Steel 304 | 193,000 | 0.29 | 74,806 | 215 | 8,000 | annealed |
-| Aluminum 6061-T6 | 68,900 | 0.33 | 25,902 | 276 | 2,700 | T6 |
-| Aluminum 7075-T6 | 71,700 | 0.33 | 26,955 | 503 | 2,810 | T6 |
-| Aluminum 2024-T3 | 73,100 | 0.33 | 27,481 | 345 | 2,780 | T3 |
-| Titanium Ti-6Al-4V | 113,800 | 0.342 | 42,399 | 880 | 4,430 | Grade 5, annealed |
-| Copper C11000 | 115,000 | 0.31 | 43,893 | 69 | 8,890 | annealed |
-| Brass C26000 | 110,000 | 0.375 | 40,000 | 75 | 8,530 | annealed |
+| Material | E (MPa) | nu | G (MPa) | Yield (MPa) | Density (kg/m³) | α (10⁻⁶/K) | Condition |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Structural Steel ASTM A36 | 200,000 | 0.26 | 79,365 | 250 | 7,850 | 11.7 | hot rolled |
+| Steel AISI 1018 | 205,000 | 0.29 | 79,457 | 370 | 7,870 | 12.0 | cold drawn |
+| Steel AISI 4140 | 205,000 | 0.29 | 79,457 | 417 | 7,850 | 12.3 | annealed |
+| Stainless Steel 304 | 193,000 | 0.29 | 74,806 | 215 | 8,000 | 17.3 | annealed |
+| Aluminum 6061-T6 | 68,900 | 0.33 | 25,902 | 276 | 2,700 | 23.6 | T6 |
+| Aluminum 7075-T6 | 71,700 | 0.33 | 26,955 | 503 | 2,810 | 23.6 | T6 |
+| Aluminum 2024-T3 | 73,100 | 0.33 | 27,481 | 345 | 2,780 | 23.2 | T3 |
+| Titanium Ti-6Al-4V | 113,800 | 0.342 | 42,399 | 880 | 4,430 | 8.6 | Grade 5, annealed |
+| Copper C11000 | 115,000 | 0.31 | 43,893 | 69 | 8,890 | 17.0 | annealed |
+| Brass C26000 | 110,000 | 0.375 | 40,000 | 75 | 8,530 | 19.9 | annealed |
 
 G is computed as E / (2(1 + nu)), the relation an isotropic solver needs. Handbook
 (measured) G values are within a few percent of it. If you pass your own `G` that
@@ -358,13 +402,18 @@ print(lc.summary())                              # supports, loads and their res
 F = lc.load_vector()                             # global force vector
 
 # other options
-# lc.fix("left", "x")                            # only some components (roller)
+# lc.fix("left", "x")                            # only some components (x/y/z)
+# lc.roller("slope")                             # no motion along the face normal, any orientation
+# lc.hinge("hole")                               # pin: radial (+ axial) fixed, rotates about the
+#                                                # hole axis (fitted to the mesh, or axis=, center=)
+# lc.constrain_direction("edge", (1, 1, 0))      # u . d = 0 for any direction d
+# lc.moment("tip", (0, 0, 5e4))                  # N mm; 2D: a scalar about z
 # lc.displacement("tip", uy=-0.5)                # prescribed non-zero displacement (mm)
 # lc.distributed_load("hole", pressure=5.0)      # MPa, normal; + pushes into the body
 # lc.distributed_load("tip", total_force=(0, -400))              # N, spread uniformly
 # lc.distributed_load("right", pressure=lambda x: 0.01 * x[:, 1])  # varying with position
 
-# once the stiffness matrix K exists (next stage):
+# solve_static does the rest; by hand, with a stiffness matrix K:
 # K_ff, F_f = lc.reduce(K)
 # u = lc.expand(scipy.sparse.linalg.spsolve(K_ff, F_f))
 # R = lc.reactions(K, u)                         # support reactions (n_nodes, ndim)
@@ -382,6 +431,15 @@ F = lc.load_vector()                             # global force vector
 - Pressure uses the outward normal of the element next to each edge or face, so
   pressure inside a hole correctly pushes outward.
 - Conflicting supports (same dof fixed to two different values) raise an error.
+- Rollers, hinges and `constrain_direction` constrain a node along directions that need not
+  be x, y or z. Each such node gets its own orthonormal frame (first axes = the constrained
+  directions, from an SVD), so `reduce` works with `K̃ = TᵀKT` and the constraints become
+  ordinary fixed dofs; `expand` rotates back (`u = T ũ`). Reactions are `K u − F` at every
+  supported node.
+- A hinge fits the hole's axis to the face normals (SVD), refines axis and centre by least
+  squares, and refuses selections that are not round or cover less than 90° of a circle.
+- `moment` spreads `M` over the selection as nodal forces `f = w (I⁻¹M) × r` about the
+  weighted centroid (`w` = tributary area): zero net force and exactly the moment `M`.
 
 See [`examples/load_case_demo.py`](examples/load_case_demo.py).
 
@@ -417,13 +475,15 @@ result.field("Stress XX")              # any of fea.solver.FIELDS
 Added on request (Mechanics of Materials): **plane stress / plane strain** (2D, from Form A/B
 with σzz = 0 or εzz = 0), **von Mises stress and factor of safety** (yield strength / σvm),
 **principal stresses and Tresca** (σ1 − σ3), and **gravity** ρg as the body force X, Y, Z
-(density from the material library).
+(density from the material library), and a uniform **temperature change** ΔT (thermal expansion α from the material library).
 
 Verified against exact solutions (tests in `tests/test_solver.py`):
 - **Patch tests:** uniform tension is exact to round-off on every element type (tri3/6/10, quad4/8/9, tet4/10, hex8/20/27, wedge6).
 - **Cantilever:** tip deflection within 0.2 % of Timoshenko beam theory.
 - **Hanging bar:** under gravity, the tip deflection matches ρgL²/2E and the reactions equal the weight.
 - **Thick-walled cylinder:** under internal pressure, the radial displacement matches the Lamé solution.
+
+End to end through the app's model layer (geometry → Gmsh mesh → solve), `python -m fea verify` runs eight benchmarks against hand calculations; see [docs/VERIFICATION.md](docs/VERIFICATION.md).
 
 ### Automatic mesh convergence
 
@@ -504,18 +564,24 @@ Short version - details and fixes in [docs/mesh_import.md](docs/mesh_import.md#g
    so use `Curve In BoundingBox{x-eps, ...}` / `getEntitiesInBoundingBox` with an `eps`,
    never exact equality.
 
-## Next steps
+## Status
 
-Stage 1 delivers the mesh. Next stages of the project:
+All stages of the project are done:
 
-1. **Materials and sections** - the material library is done (`fea.materials`); still to do:
-   assign a material per physical group, plus plane stress/strain and thickness.
-2. **Element routines** - shape functions in Gmsh node order (from `local_coords`),
-   Gauss quadrature, element stiffness `k_e` for tri3/tri6/quad4/tet4/tet10.
-3. **Assembly** - vectorized global stiffness in `scipy.sparse` (COO -> CSR) from the
-   connectivity arrays.
-4. **Boundary conditions and loads** - done (`fea.boundary_conditions.LoadCase`); body
-   forces (gravity) are not implemented yet.
-5. **Solver** - done (`fea.solver.solve_static`, see [Solver](#solver)).
-6. **Post-processing** - stresses/strains, and writing results back into Gmsh views
-   (`gmsh.view.addModelData`) to look at them in the Gmsh GUI.
+1. **Mesh import** from Gmsh (`fea.mesh`), including CAD, STL and `.msh` files.
+2. **Materials** (`fea.materials`): a library of steels, aluminium, titanium, copper and brass,
+   plus custom materials, with thermal expansion.
+3. **Fixtures and loads** (`fea.boundary_conditions.LoadCase`): fixed, rollers, pins,
+   enforced displacements, forces, pressures, moments, bearing loads, gravity and a
+   temperature change.
+4. **Element routines and solver** (`fea.elements`, `fea.constitutive`, `fea.solver`):
+   2D and 3D elements (the app uses linear or quadratic ones), plane stress / plane strain.
+5. **Post-processing**: stresses, strains, von Mises, principal stresses, factor of safety,
+   reactions, probes, sections, pictures and PDF / HTML reports.
+6. **Convergence study** with a Zienkiewicz–Zhu error estimate (`fea.adaptivity`).
+7. **Verification** against hand calculations (`python -m fea verify`,
+   [docs/VERIFICATION.md](docs/VERIFICATION.md)).
+
+What it does not do (see [INSTRUCTIONS.md § Limits](INSTRUCTIONS.md#7-limits)): large
+deflections, nonlinear materials, contact, dynamics, more than one material per model, or a
+temperature that varies through the part.

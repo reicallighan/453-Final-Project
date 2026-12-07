@@ -5,7 +5,7 @@ linear-elastic static analysis, from geometry to stress results.
 
 **Contents:** [1. Install](#1-install-once) · [2. Start](#2-start-the-app) ·
 [3. Run an analysis](#3-run-an-analysis-step-by-step) · [4. Read results](#4-read-the-results-correctly) ·
-[5. Units](#5-units) · [6. Troubleshooting](#6-troubleshooting) · [7. Not done yet](#7-not-done-yet) ·
+[5. Units](#5-units) · [6. Troubleshooting](#6-troubleshooting) · [7. Limits](#7-limits) ·
 [8. For developers](#8-for-developers)
 
 ---
@@ -40,8 +40,8 @@ Double-click **`FEA App.bat`** in the project folder.
   app opens. If Windows *Smart App Control* is on, the very first start can take an extra
   minute while Windows checks the new files.
 - **After that:** the app opens directly.
-- **Shortcut:** drag a model file (`.step`, `.sldprt`, `.stl`...) onto `FEA App.bat` to open it
-  straight away.
+- **Shortcut:** drag a model file (`.step`, `.sldprt`, `.stl`...) or a saved project
+  (`.feaproj`) onto `FEA App.bat` to open it straight away.
 - **Desktop shortcut:** right-click `FEA App.bat` → *Show more options → Send to → Desktop*.
 
 ## 3. Run an analysis, step by step
@@ -52,16 +52,29 @@ The **toolbar** runs left to right in the order you use it. The **sidebar** list
 in the model; double-click an item to edit it, or press **Delete** to remove it. The **Checks**
 box shows what is still missing (yellow ⚠) before you can solve.
 
+- **Undo / Redo** (the ‹ › arrows, **Ctrl+Z** / **Ctrl+Y**) take back any change to split
+  lines, fixtures, loads, mesh controls, material and settings. Hover over the arrow to see what
+  it will undo. Meshing and solving are not undone; mesh and solve again afterwards.
+- **Save** (**Ctrl+S**) keeps the whole set-up in one `.feaproj` file (see §3.11).
+  **File → Open recent** lists the last 8 files you opened or saved.
+
 ### 3.1 Get a model
 
 - **Open...** accepts:
+  - **FEA project** (`.feaproj`): a model you saved earlier, with everything you set up.
   - **STEP / IGES** (`.step`, `.stp`, `.iges`): the best choice for CAD parts.
   - **SolidWorks part** (`.sldprt`): works only on a PC with SolidWorks installed. The app asks
     SolidWorks to convert the part in the background (10–60 s), and your file is not changed.
     Without SolidWorks: in SolidWorks use *File → Save As → STEP AP214*.
-  - **STL** (`.stl`): works, but STL files have no units (the app assumes mm) and flat sides may
-    be split into several faces.
-  - **Gmsh files** (`.geo`, `.msh`).
+  - **STL** (`.stl`): works, but STL files store no units, so the app asks what unit the part
+    was exported in (mm, cm, m or inches). Each choice shows the size the part would have, so
+    pick the one that looks right. Flat sides may be split into several faces. In an STL, holes and fillets are made of flat facets: fine for
+    displacements, but the peak stress at a hole or fillet comes out too high and keeps rising
+    as the mesh is refined. **For stresses at holes and fillets, open the `.sldprt` or a STEP
+    file instead.**
+  - **Gmsh files** (`.geo`, `.msh`). A `.msh` file that holds only the solid's elements (no
+    faces or edges) works too: the app finds its outside and splits it into faces at sharp
+    edges, so you can still pick faces for fixtures and loads.
 - **New shape...** makes a rectangle or plate with hole (2D), or a box or cylinder (3D), with
   your dimensions. It's good for quick checks against hand calculations.
 
@@ -76,17 +89,54 @@ The selection turns yellow.
 
 2D models put fixtures and loads on **edges**. 3D models use **faces** (or points).
 
-### 3.3 Add fixtures (supports)
+### 3.3 Split lines: put a fixture or load on part of a face (optional)
 
-Select the face, edge or point, then click **Add fixture**:
+![Split lines: a plane split and a round patch carrying a pressure](docs/images/8_split_lines.png)
 
-- **Fixed (all directions):** a clamped support.
-- **Fixed in selected directions:** tick X, Y or Z to make a roller or slider (e.g. fix only Y).
+A fixture or load covers a whole face. To use only part of a face (half of the top, or a round
+pad where a load sits), split the face first, as with a split line in SolidWorks. Select the
+face, click **Split line** (Ctrl+K) and choose a type:
+
+- **Plane:** cuts the selected faces where a plane crosses them. Pick the normal (**X**, **Y**,
+  **Z** or a custom vector) and a point the plane goes through. For an X plane only the point's
+  x matters, so "X = 50" cuts at x = 50 mm.
+- **Circle:** cuts a round patch (centre and radius) out of the selected face, e.g. the
+  footprint of a load pad, washer or bolt head. The circle sits square to the face at its centre.
+
+Press **Pick on model** and click the part to set the point or centre. In 2D models, split lines
+divide the selected **edges** instead (the plane becomes a line across the x-y plane).
+
+- The part stays one solid, and the new faces appear in the lists and in the view.
+- Fixtures and loads already on a face that you split stay on all of its pieces.
+- **Split lines** in the sidebar lists them. Double-click one to change it, or press **Delete**
+  to remove it; the pieces join up again, and a fixture or load on one piece then covers the
+  whole face.
+- Changing a split line clears the mesh: mesh again before solving.
+- Split lines work on STEP / IGES, SolidWorks parts and *New shape* models. They do not work on
+  STL files (open the part as STEP or `.sldprt`) or `.msh` files.
+
+### 3.4 Add fixtures (supports)
+
+![Add fixture dialog](docs/images/7_fixture_dialog.png)
+
+Select the face, edge or point, then click **Add fixture** and pick a **Type**:
+
+| Type | Select | What it does |
+|---|---|---|
+| **Fixed (all directions)** | faces, edges or points | Clamped: the selection cannot move at all. |
+| **Fixed in selected directions** | faces, edges or points | Tick X, Y and/or Z; only those directions are held (e.g. fix only Y). |
+| **Roller / slider** | faces (2D: edges) | No motion *through* the face; it can slide along it. Works on faces at any angle and on curved faces, not just faces lined up with X, Y or Z. |
+| **Pin / hinge** | the inside face(s) of a **round hole** (2D: the hole's edge) | The hole cannot move sideways, so the part can only **rotate about the hole's axis**. Tick *Also stop sliding along the hole axis* to stop it sliding along the pin too. |
+| **Enforced displacement** | faces, edges or points | The ticked directions **move by the amount you type** (0 holds them in place); unticked directions are free. Use it to pull, push or bend a part by a known amount. The reaction force at this support (sidebar → Results, report) is the force needed. |
+
+> ⚠ A pin alone lets the part spin around it. Add a second support (e.g. a roller at the
+> other end), or the solve reports "not held well enough".
 
 The dialog stays open while you click in the view; its list ticks whatever you select.
-Blue cones show fixtures.
+Fixtures are drawn in the view: blue cones (fixed), balls (roller), a pin through the hole
+(hinge), blue arrows along the motion (enforced displacement).
 
-### 3.4 Add loads
+### 3.5 Add loads
 
 ![Add load dialog](docs/images/2_add_load_dialog.png)
 
@@ -97,24 +147,30 @@ Click **Add load** and pick one of these:
 | **Force** | N | Pick a direction (±X/±Y/±Z or a custom vector). **Total** shares the force over everything selected; **Per item** gives *each* selected face, edge or point the full force, the same as SolidWorks' "Per item". |
 | **Pressure** | MPa | Acts perpendicular to the surface. Positive pushes **into** the part. |
 | **Traction** | MPa | Force per area in a direction you choose. |
+| **Moment** | N·mm | Twists the selected faces (2D: edges) or points about an axis you choose (right-hand rule: thumb along the axis, fingers show the turn). In 2D it is about Z: **+Z** is counter-clockwise, **−Z** clockwise. The app spreads it over the selection as forces that add up to the moment and no net force. |
+| **Bearing load** | N | A pin or bolt pushing on a **round hole**: select the inside face(s) of the hole (2D: its edge) and the direction of the force (across the hole). Like SolidWorks' bearing load, the force is spread over the half of the hole facing the load as a cosine-shaped pressure: largest in line with the force, zero at the sides and on the back half. |
+
+**A force at any point of the part:** in the load dialog set **Apply to → A point anywhere
+on the part**, press **Pick on model** and click the spot in the 3D view (or type x, y, z in
+mm). The force acts at the mesh node nearest to that point.
 
 > ⚠ When you compare with SolidWorks, check its *Total* vs *Per item* setting. That alone can
 > make a factor-of-2 difference.
 
-Red arrows show loads.
+Red arrows show loads; a moment shows as arrows circling its axis.
 
-### 3.5 Assign a material
+### 3.6 Assign a material
 
 ![Material library](docs/images/3_material_library.png)
 
 Open **Material library**, pick a row and click **Assign to model**. You can switch units
-(MPa, GPa, psi, ksi). **New custom material...** adds your own (E, ν, yield, and density
-if you want gravity).
+(MPa, GPa, psi, ksi). **New custom material...** adds your own (E, ν, yield, density
+if you want gravity, and thermal expansion α if you want a temperature change).
 
 **2D models only:** double-click *Thickness ...* in the sidebar to set the plate thickness and
 plane stress or plane strain.
 
-### 3.6 Mesh
+### 3.7 Mesh
 
 Click **Mesh**. The defaults are good: **quadratic** elements and an automatic size of about
 half the part's thinnest section.
@@ -123,20 +179,59 @@ half the part's thinnest section.
 - **Avoid "Linear" elements.** They are far too stiff in bending: deflections can come out 3–5×
   too small. The app warns you if you use them.
 
-### 3.7 Solve
+**Mesh control (finer elements in one place).** *Model → Mesh control...* (Ctrl+Shift+G): pick
+points, edges or faces and an element size. The elements there get that size and grow
+smoothly to the normal size further away, like a SolidWorks mesh control. Use it at holes,
+fillets and wherever the stress changes quickly, instead of making the whole mesh fine. Mesh
+controls are listed under **Mesh** in the sidebar (double-click to edit, Delete to remove);
+mesh again after changing them.
 
-Click **Solve** (F5). In the dialog you can turn on **gravity** (self-weight). The part
-needs a material, at least one fixture, and at least one load (or gravity).
+### 3.8 Solve
 
-### 3.8 Look at the results
+Click **Solve** (F5). In the dialog you can turn on:
+
+- **Gravity** (self-weight). Needs the material's density.
+- **Temperature change ΔT** of the whole part. It needs the material's thermal expansion α:
+  every library material has it, and custom materials can have one. A part that is free to
+  grow only gets bigger; supports that stop it growing cause thermal stress (a fully
+  restrained steel bar heated by 50 °C reaches about −117 MPa).
+
+The part needs a material, at least one fixture, and something that loads it: a load,
+gravity, a temperature change or an enforced displacement. Gravity and ΔT are listed under
+**Loads** in the sidebar.
+
+Meshing, solving and convergence studies run in the background: a small window shows the
+elapsed time, and the 3D view keeps redrawing. **Cancel** stops waiting for a solve; a
+convergence study **Stop**s after the mesh it is working on and keeps the finest result.
+
+### 3.9 Look at the results
 
 ![Results view](docs/images/4_results_von_mises.png)
 
 - **Results view** panel (bottom left):
   - **Show** chooses the result: displacement (total or X/Y/Z), von Mises stress, factor
     of safety, principal stresses, Tresca, and any stress or strain component.
+  - **Colors:** *SolidWorks* (default) runs blue (low) → green → red (high), like SolidWorks;
+    for factor of safety, red means low safety. *Single hue* is a light-to-dark scale (two
+    colours meeting at grey for results with + and − values, such as stress X). It stays
+    readable for colour-blind readers and in black-and-white prints.
+  - **Min / max labels** marks where the shown result is largest and smallest on the part.
+    The box at the top left gives both values and their x, y, z positions (undeformed, in mm).
   - **Deformed shape** draws the part bent, magnified by the "x" factor (exaggerated so you can
-    see it). The thin outline is the undeformed part.
+    see it). The thin outline is the undeformed part. **Animate** swings the part between its
+    undeformed and deformed shape (press **Stop** to end); it works in section view too.
+  - **Graph...** plots a result along the part (see below).
+  - **Section** (3D) cuts the part with a plane to show the result *inside*. Choose X, Y or Z,
+    drag the slider to move the cut, and tick **Flip** to keep the other half.
+  - **Probe**: press it, then click the part to read the result there. Each click adds a
+    label (P1, P2, ...) with the value at the nearest node; the list below gives its x, y, z
+    and also von Mises stress, displacement and factor of safety (right-click → *Copy all*).
+    **Clear** removes them. Probes stay when you change **Show**.
+  - **Save: Picture...** saves the view as PNG / JPG; **Report...** saves a report (PDF or
+    web page) with the model, material, supports, loads, mesh, a picture of the view, peak
+    results with their locations, reactions per support and the equilibrium checks. Both
+    are also in the **File** menu.
+  ![Section view with two probes](docs/images/9_section_probe.png)
 - **Sidebar → Results** lists max displacement, max von Mises, min factor of safety,
   reactions and the equilibrium check.
 - **Solver report...** gives the full numbers: peaks, reactions, and all equilibrium and
@@ -144,13 +239,37 @@ needs a material, at least one fixture, and at least one load (or gravity).
 - **Model view** returns to editing. Changing anything marks the results "out of date";
   solve again.
 
-### 3.9 Mesh convergence (recommended before trusting a result)
+**Displacement graph (Graph...)**
+
+![Displacement graph](docs/images/6_graph.png)
+
+The graph cuts the part into slices along X, Y or Z and plots one value per slice. It opens on
+the largest displacement component along the part's longest direction, which for a beam is
+its deflection curve. Change **Show** for any other result, and **Per slice** for the
+largest magnitude, average, maximum or minimum in each slice. **Export CSV...** saves the
+numbers for Excel or a report; the toolbar zooms and saves the picture.
+
+### 3.10 Mesh convergence (recommended before trusting a result)
 
 ![Convergence results](docs/images/5_convergence.png)
 
 Click **Convergence** (F6) and then **Run**. The app re-meshes finer where the error is
 highest, solves again, and repeats until the results change by less than 2 %. It then shows
 the table and graphs above, and the model shows the finest mesh's result.
+
+### 3.11 Save and open your work
+
+**File → Save** (Ctrl+S) writes one `.feaproj` file with the part, split lines, fixtures, loads,
+mesh controls, material (also your custom materials), mesh settings, gravity and units. Open it
+again with **Open...**, or drag it onto `FEA App.bat`. The file contains a copy of the part,
+so it still opens if the original STEP / STL file is moved; send it to a teammate as it is.
+
+By default the mesh and results are **not** saved (they can be large and are quick to make
+again): after opening, click **Mesh** and **Solve**. To keep them, tick **File → Save mesh and
+results in project files** (the app remembers this). Opening such a file puts the exact mesh
+back, including a mesh refined by a convergence study, and solves it again, so the same results
+appear at once. The title bar shows `*` when there are unsaved changes, and the app asks before
+closing or opening another model.
 
 ## 4. Read the results correctly
 
@@ -159,6 +278,10 @@ the table and graphs above, and the model shows the finest mesh's result.
   singularity*. It keeps rising as the mesh gets finer, in every FEA program. The convergence
   study detects this and tells you. Report the stress a little away from those spots, or in
   the middle of a span.
+- **Holes and fillets are real stress concentrations; they converge.** The convergence study
+  refines around them, and their peak stress settles (e.g. a plate with a hole settles at the
+  textbook value, Kt ≈ 2.5 on the net section). This holds for STEP / SolidWorks geometry with
+  truly round holes; see the STL note in §3.1.
 - **Comparing with SolidWorks:** use the same force type (Total / Per item), material and
   fixtures. Displacements should then agree to within about 1 %. On our test beam they matched
   to 4 digits: 5.735 mm in both. Peak stresses at the fixed end will not match, for the reason
@@ -168,15 +291,24 @@ the table and graphs above, and the model shows the finest mesh's result.
 
 ## 5. Units
 
-| Quantity | Unit |
-|---|---|
-| Length, displacement | mm |
-| Force | N |
-| Stress, pressure, E, G | MPa (= N/mm²) |
-| Density | kg/m³ |
-| Gravity | m/s² |
+**View → Units** switches between SI and US customary units. Every dialog, the sidebar, the
+results, probes, graphs and reports then use the chosen units, and the project file
+remembers them. (The model is always solved in SI; only what you see and type changes.)
 
-STEP, IGES and SolidWorks parts are read in mm automatically. **Keep STL files in mm.**
+| Quantity | SI (default) | US customary |
+|---|---|---|
+| Length, displacement | mm | in |
+| Force | N | lbf |
+| Moment | N·mm | lbf·in |
+| Stress, pressure, E, G | MPa (= N/mm²) | psi |
+| Density | kg/m³ | lb/in³ |
+| Gravity | m/s² | ft/s² |
+| Temperature change ΔT | °C (= K) | °F |
+| Thermal expansion α | 1/°C | 1/°F |
+
+STEP, IGES and SolidWorks parts are read in mm automatically (shown in inches when you pick
+US units). For STL files the app asks for the unit when you open them. The app also remembers
+your unit choice for the next start.
 
 ## 6. Troubleshooting
 
@@ -187,21 +319,31 @@ STEP, IGES and SolidWorks parts are read in mm automatically. **Keep STL files i
 | "Windows Smart App Control is still checking..." or "An Application Control policy has blocked this file" | Windows has not finished approving the new 3D-library files yet (only right after installing). Wait a minute and start again. If it never goes away, Smart App Control is permanently blocking a file: send `app.log` to the team. Turning Smart App Control off fixes it, but Windows only lets you turn it back on by reinstalling, so ask before doing that. |
 | App doesn't open / closes at once | Open `%LOCALAPPDATA%\megn453-fea\app.log` and send it to the team. |
 | `.sldprt` won't open | It needs SolidWorks on this PC. Otherwise export STEP from SolidWorks and open that. |
-| "Not held well enough" when solving | The part can still slide or spin. Add fixtures, e.g. fix one face fully. |
+| "Not held well enough" when solving | The part can still slide or spin. Add fixtures, e.g. fix one face fully. A pin / hinge alone always leaves the rotation about the pin free; rollers alone can leave sliding free. |
+| "needs a round hole" when adding a pin / hinge | Select the inside face(s) of a round hole, not a flat face. CAD programs often split a hole into two half faces: select both. |
 | Results look far too stiff | You are probably on **Linear** elements. Mesh with **Quadratic**. |
 | Results differ from SolidWorks by 2× | Check SolidWorks' **Total vs Per item** force setting. |
 | Huge peak stress at a corner | A stress singularity (see §4). Read the stress away from the corner. |
-| Solve is slow | Larger element size, or fewer convergence iterations. 3D parts with more than 60k elements take minutes. |
+| Solve is slow | The automatic mesh keeps 3D parts to about 25k elements (a solve takes 1–3 min). Finer meshes and convergence studies near their 40k-element limit can take 10+ min per solve. Use a larger element size or fewer iterations. |
+| Long run stopped making progress | Windows went to sleep and paused it. For long convergence studies keep the PC plugged in and turn sleep off. |
+| "element ... is inverted or degenerate" | Curved elements folded at a hole or fillet. The app now repairs these automatically after meshing (the Checks panel says so). If it still appears, mesh with a slightly different element size. |
+| High stress at a hole in an STL model that keeps rising | Expected: the STL hole is made of flat facets. Use the `.sldprt` or a STEP file for stresses at holes. |
+| An STL part is far too big or too small (25×, 1000×) | It was opened with the wrong unit. Open it again and pick the unit whose size looks right. |
+| "has no thermal expansion coefficient" | The material has no α. Pick a library material or make a custom material with *Enter thermal expansion*. |
+| Not sure the solver is right | **Help → Verification benchmarks** solves problems with known answers (beam, plate with hole, thick cylinder, thermal stress, ...) and compares them with hand calculations. See [docs/VERIFICATION.md](docs/VERIFICATION.md). |
 
-## 7. Not done yet
+## 7. Limits
 
-Still to do from `Prompts.txt`:
-- moment loads
-- pinned / hinge supports
-- roller supports on faces that are not aligned with X, Y or Z
-- markers for the min/max stress location
-- a displacement graph
-- a SolidWorks-style green-to-red color scale
+- **Linear static only:** small deflections, linear-elastic material, no contact, no dynamics.
+- **One material per model.**
+- **Temperature:** one uniform temperature change for the whole part (no heat flow, no
+  temperature that varies through the part).
+- **Project files keep the set-up;** the mesh and results only when *Save mesh and results* is
+  ticked. A `.msh` model is meshed again from its file instead.
+- **Undo** covers the model set-up only, not meshing or solving.
+- **A pin / hinge is ideal:** the hole keeps its round shape against a rigid pin and the part
+  turns freely. Real pins have clearance and contact; the stress right at the hole edge is an
+  estimate.
 
 ## 8. For developers
 

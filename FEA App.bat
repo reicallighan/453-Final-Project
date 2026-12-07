@@ -5,7 +5,7 @@ rem
 rem  First start: creates the Python environment (.venv) and installs the
 rem  packages from requirements.txt. That takes a few minutes, once.
 rem  After that the app opens directly. Drag a model file (STEP, SLDPRT, STL,
-rem  GEO, MSH) onto this file to open it in the app.
+rem  GEO, MSH) or a saved project (.feaproj) onto this file to open it in the app.
 rem  Problems are logged in %LOCALAPPDATA%\megn453-fea\app.log
 rem ==========================================================================
 setlocal

@@ -1,13 +1,21 @@
-"""Dialogs: fixtures, loads, material library, mesh settings, new shape, 2D settings."""
+"""Dialogs: fixtures, loads, split lines, mesh controls, material library, mesh settings, new shape,
+2D settings, solve options, convergence and result graphs.
+
+Numbers are typed and shown in the display units (:mod:`fea.gui.units`); the dialogs hand mm,
+N and MPa to the project.
+"""
 
 from __future__ import annotations
 
 import warnings
 
+import numpy as np
+
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..materials import MATERIAL_LIBRARY, STRESS_UNITS, Material
-from .project import DIM_NAMES, SHAPES, Fixture, Load, MeshSettings, Project
+from . import units
+from .project import DIM_NAMES, SHAPES, Fixture, Load, MeshControl, MeshSettings, Project, SplitLine
 
 _HELP_STYLE = "color: #5a5f66;"
 
@@ -29,6 +37,32 @@ def _spin(value: float, *, minimum: float = -1e12, maximum: float = 1e12, decima
     s.setKeyboardTracking(False)
     s.setMinimumWidth(130)
     return s
+
+
+class UnitSpin(QtWidgets.QDoubleSpinBox):
+    """Spin box that shows a model value (mm, N, MPa, ...) in the current display units."""
+
+    def __init__(self, value: float, quantity: str, *, minimum: float = -1e12, maximum: float = 1e12,
+                 decimals: int = 4) -> None:
+        super().__init__()
+        self.setRange(minimum, maximum)
+        self.setDecimals(decimals)
+        self.setKeyboardTracking(False)
+        self.setMinimumWidth(130)
+        self.set_quantity(quantity)
+        self.set_model_value(value)
+
+    def set_quantity(self, quantity: str) -> None:
+        """Change what the number is (the typed number stays, the unit label follows)."""
+        self.quantity = quantity
+        u = units.unit(quantity)
+        self.setSuffix(f" {u}" if u else "")
+
+    def model_value(self) -> float:
+        return float(units.from_display(self.value(), self.quantity))
+
+    def set_model_value(self, value: float) -> None:
+        self.setValue(float(units.to_display(value, self.quantity)))
 
 
 # ---------------------------------------------------------------------------
@@ -83,6 +117,15 @@ class EntityPicker(QtWidgets.QWidget):
             self.set_checked(*keep)
         else:
             self._fill()
+
+    def start_with(self, selection) -> None:
+        """Show the view's selection; with nothing selected, show the kind of entity the view is
+        picking (so a click in the view keeps working), or faces (3D) / edges (2D)."""
+        dim, tags = selection if selection else (None, [])
+        if dim not in self.dims:
+            boundary = self.project.model_dim - 1
+            dim, tags = (boundary if boundary in self.dims else self.dims[-1]), []
+        self.set_checked(dim, tags)
 
     def _fill(self) -> None:
         d = self.dim_combo.currentData()
@@ -154,11 +197,34 @@ class _ItemDialog(QtWidgets.QDialog):
         layout = QtWidgets.QVBoxLayout(self)
         layout.addLayout(self.form)
         layout.addWidget(picker, 1)
-        layout.addWidget(_help(help_text))
+        self.help_label = _help(help_text)
+        layout.addWidget(self.help_label)
         layout.addWidget(self.error)
         layout.addWidget(self.buttons)
         picker.changed.connect(lambda: self.previewChanged.emit(picker.checked()))
         self.resize(420, 560)
+
+    def event(self, e: QtCore.QEvent) -> bool:
+        # rows shown or hidden (another type picked): grow so nothing overlaps
+        if e.type() == QtCore.QEvent.LayoutRequest:
+            QtCore.QTimer.singleShot(0, self._fit_height)
+        return super().event(e)
+
+    def _fit_height(self) -> None:
+        """Grow (never shrink) to the height the content needs at the current width.
+
+        Qt's minimum size leaves out the extra lines of word-wrapped help text, so without this
+        the list and the rows below it can be drawn on top of each other.
+        """
+        lay = self.layout()
+        if lay is None:
+            return
+        need = lay.totalHeightForWidth(self.width()) if lay.hasHeightForWidth() else lay.sizeHint().height()
+        screen = self.screen()
+        if screen is not None:
+            need = min(need, screen.availableGeometry().height() - 60)
+        if need > self.height():
+            self.resize(self.width(), need)
 
     def _submit(self) -> None:
         try:
@@ -171,7 +237,14 @@ class _ItemDialog(QtWidgets.QDialog):
 
 
 class FixtureDialog(_ItemDialog):
-    """Add or edit a fixture (fully fixed, or fixed in chosen directions)."""
+    """Add or edit a support: fixed, fixed in chosen directions, roller, pin / hinge, or an
+    enforced displacement."""
+
+    KINDS = [("Fixed (all directions)", "fixed"),
+             ("Fixed in selected directions (X / Y / Z)", "directions"),
+             ("Roller / sliding (no motion through the face)", "roller"),
+             ("Pin / hinge (round hole: rotates about its axis)", "hinge"),
+             ("Enforced displacement (moves by a set amount)", "displacement")]
 
     def __init__(self, project: Project, fixture: Fixture | None = None, selection=None, parent=None) -> None:
         super().__init__(project, "Edit fixture" if fixture else "Add fixture", parent)
@@ -179,7 +252,8 @@ class FixtureDialog(_ItemDialog):
         self.name = QtWidgets.QLineEdit(fixture.name if fixture else "")
         self.name.setPlaceholderText("automatic")
         self.kind = QtWidgets.QComboBox()
-        self.kind.addItems(["Fixed (all directions)", "Fixed in selected directions (roller / slider)"])
+        for label, key in self.KINDS:
+            self.kind.addItem(label, key)
         self.boxes = {}
         row = QtWidgets.QHBoxLayout()
         for c in "xyz"[: project.ndim]:
@@ -188,46 +262,109 @@ class FixtureDialog(_ItemDialog):
             self.boxes[c] = cb
             row.addWidget(cb)
         row.addStretch(1)
+        self.dirs_widget = QtWidgets.QWidget()
+        self.dirs_widget.setLayout(row)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.axial = QtWidgets.QCheckBox("Also stop sliding along the hole axis")
+        self.axial.setChecked(True if fixture is None else fixture.axial)
+        # enforced displacement: a tick and a value per direction (unticked = free)
+        self.move_boxes, self.move_values = {}, {}
+        grid = QtWidgets.QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        moved = dict(zip(fixture.components, fixture.values)) if fixture and fixture.kind == "displacement" else {}
+        for i, c in enumerate("xyz"[: project.ndim]):
+            cb = QtWidgets.QCheckBox(c.upper())
+            cb.setChecked(c in moved if fixture and fixture.kind == "displacement" else True)
+            spin = UnitSpin(moved.get(c, 0.0), "length", minimum=-1e6, maximum=1e6, decimals=5)
+            cb.toggled.connect(spin.setEnabled)
+            spin.setEnabled(cb.isChecked())
+            grid.addWidget(cb, i, 0)
+            grid.addWidget(spin, i, 1)
+            self.move_boxes[c], self.move_values[c] = cb, spin
+        self.move_widget = QtWidgets.QWidget()
+        self.move_widget.setLayout(grid)
         self.form.addRow("Name", self.name)
         self.form.addRow("Type", self.kind)
-        self.form.addRow("Directions", row)
+        self.form.addRow("Directions", self.dirs_widget)
+        self.form.addRow("", self.axial)
+        self.form.addRow("Move by", self.move_widget)
+        self.info = _help("")
+        self.picker = EntityPicker(project, project.allowed_dims("fixture"))
         self.kind.currentIndexChanged.connect(self._kind_changed)
-        if fixture and len(fixture.components) < project.ndim:
-            self.kind.setCurrentIndex(1)
+        if fixture:
+            key = fixture.kind if fixture.kind != "fixed" else (
+                "fixed" if len(fixture.components) >= project.ndim else "directions")
+            self.kind.setCurrentIndex([k for _, k in self.KINDS].index(key))
             for c, cb in self.boxes.items():
                 cb.setChecked(c in fixture.components)
         self._kind_changed()
-        self.picker = EntityPicker(project, project.allowed_dims("fixture"))
         if fixture:
             self.picker.set_checked(fixture.dim, fixture.tags)
-        elif selection and selection[1]:
-            self.picker.set_checked(*selection)
+        else:
+            self.picker.start_with(selection)
         self._finish_layout(self.picker, "Click points, edges or faces in the 3D view (Ctrl+click for "
-                                         "several), or tick them in the list. A fixture sets the chosen "
-                                         "displacement components to zero.")
+                                         "several), or tick them in the list.")
+        self.layout().insertWidget(1, self.info)
 
     def _kind_changed(self) -> None:
-        partial = self.kind.currentIndex() == 1
-        for cb in self.boxes.values():
-            cb.setEnabled(partial)
-            if not partial:
+        kind = self.kind.currentData()
+        p = self.project
+        boundary = DIM_NAMES[p.model_dim - 1].lower() + "s"
+        self.form.setRowVisible(self.dirs_widget, kind == "directions")
+        self.form.setRowVisible(self.axial, kind == "hinge" and p.ndim == 3)
+        self.form.setRowVisible(self.move_widget, kind == "displacement")
+        if kind != "directions":
+            for cb in self.boxes.values():
                 cb.setChecked(True)
+        texts = {
+            "fixed": "Clamped: no movement in any direction. On a single point or edge this acts as a "
+                     "pin (the part can still turn about it).",
+            "directions": "Only the ticked directions are fixed, e.g. tick only Y for a support that "
+                          "lets the part slide in X.",
+            "roller": f"Roller / frictionless: the selected {boundary} cannot move through themselves "
+                      "(normal direction) but can slide along. Works on angled and curved surfaces.",
+            "hinge": f"Pin / hinge: select the inside of a round hole ({boundary}). The hole cannot move "
+                     "sideways, so the part can only rotate about the hole's axis. Add another support "
+                     "elsewhere, or the part spins freely.",
+            "displacement": "Enforced displacement: the ticked directions move by exactly the given amount "
+                            "(0 holds them in place); unticked directions are free. Use it to pull or "
+                            "bend a part by a known amount; the reaction force shows the force needed.",
+        }
+        self.info.setText(texts[kind])
+        dims = p.allowed_dims("fixture" if kind in ("fixed", "directions") else kind)
+        self.picker.set_dims(dims)
 
     def _build(self):
         checked = self.picker.checked()
-        if not checked:
-            raise ValueError("nothing selected")
+        if not checked or not checked[1]:
+            raise ValueError(_nothing_selected(self.picker.dims))
+        kind = self.kind.currentData()
         comps = "".join(c for c, cb in self.boxes.items() if cb.isChecked())
         name = self.name.text().strip() or (self.old.name if self.old else None)
-        return self.project.make_fixture(checked[0], checked[1], comps, name), self.old
+        fkind = "fixed" if kind in ("fixed", "directions") else kind
+        if kind == "displacement":
+            moved = {c: spin.model_value() for c, spin in self.move_values.items()
+                     if self.move_boxes[c].isChecked()}
+            return self.project.make_fixture(checked[0], checked[1], "".join(moved), name, "displacement",
+                                             values=moved), self.old
+        return self.project.make_fixture(checked[0], checked[1], comps, name, fkind,
+                                         self.axial.isChecked()), self.old
+
+
+def _nothing_selected(dims) -> str:
+    names = " / ".join(DIM_NAMES[d].lower() for d in dims)
+    return f"select at least one {names}: tick it in the list or click it in the view"
 
 
 class LoadDialog(_ItemDialog):
-    """Add or edit a force, pressure or traction load."""
+    """Add or edit a force, pressure, traction or moment load, on entities or at any point."""
+
+    locationModeChanged = QtCore.Signal(bool)     # "pick a point on the model" switched on / off
 
     DIRECTIONS = [("+X", (1, 0, 0)), ("-X", (-1, 0, 0)), ("+Y", (0, 1, 0)), ("-Y", (0, -1, 0)),
                   ("+Z", (0, 0, 1)), ("-Z", (0, 0, -1)), ("Custom vector", None)]
-    KINDS = [("Force (N)", "force"), ("Pressure (MPa)", "pressure"), ("Traction (MPa)", "traction")]
+    KINDS = [("Force", "force"), ("Pressure", "pressure"), ("Traction (force per area)", "traction"),
+             ("Moment", "moment"), ("Bearing load (pin / bolt in a hole)", "bearing")]
 
     def __init__(self, project: Project, load: Load | None = None, selection=None, parent=None) -> None:
         super().__init__(project, "Edit load" if load else "Add load", parent)
@@ -237,7 +374,8 @@ class LoadDialog(_ItemDialog):
         self.kind = QtWidgets.QComboBox()
         for label, key in self.KINDS:
             self.kind.addItem(label, key)
-        self.magnitude = _spin(load.magnitude if load else 1000.0, decimals=4)
+        self.magnitude = UnitSpin(load.magnitude if load else units.from_display(1000.0, "force"),
+                                  load.quantity if load else "force")
         self.direction = QtWidgets.QComboBox()
         for label, vec in self.DIRECTIONS:
             if project.ndim == 2 and vec is not None and vec[2] != 0:
@@ -259,13 +397,32 @@ class LoadDialog(_ItemDialog):
                                      "point, edge or face.")
         if load is not None and load.distribution == "per_item":
             self.distribution.setCurrentIndex(1)
+        self.where = QtWidgets.QComboBox()
+        self.where.addItem("Selected points / edges / faces", "entities")
+        self.where.addItem("A point anywhere on the part (click or type x, y, z)", "location")
+        self.loc = [UnitSpin(0.0, "length") for _ in range(project.ndim)]
+        loc_row = QtWidgets.QHBoxLayout()
+        loc_row.setContentsMargins(0, 0, 0, 0)
+        for axis, s_ in zip("xyz", self.loc):
+            loc_row.addWidget(QtWidgets.QLabel(axis))
+            loc_row.addWidget(s_)
+        self.pick_btn = QtWidgets.QPushButton("Pick on model")
+        self.pick_btn.setCheckable(True)
+        self.pick_btn.setToolTip("Then click anywhere on the part in the 3D view")
+        self.pick_btn.toggled.connect(self.locationModeChanged.emit)
+        loc_row.addWidget(self.pick_btn)
+        self.loc_widget = QtWidgets.QWidget()
+        self.loc_widget.setLayout(loc_row)
         self.form.addRow("Name", self.name)
         self.form.addRow("Type", self.kind)
         self.form.addRow("Magnitude", self.magnitude)
         self.form.addRow("Force is", self.distribution)
         self.form.addRow("Direction", self.direction)
         self.form.addRow("", self.custom_widget)
+        self.form.addRow("Apply to", self.where)
+        self.form.addRow("Point", self.loc_widget)
         self.picker = EntityPicker(project, project.allowed_dims("force"))
+        self.where.currentIndexChanged.connect(self._where_changed)
         self.info = _help("")
         self.kind.currentIndexChanged.connect(self._kind_changed)
         self.direction.currentIndexChanged.connect(self._direction_changed)
@@ -273,17 +430,23 @@ class LoadDialog(_ItemDialog):
             self.kind.setCurrentIndex([k for _, k in self.KINDS].index(load.kind))
             if load.direction is not None:
                 self._set_direction(load.direction)
+            if load.location is not None:
+                self.where.setCurrentIndex(1)
+                for s_, v in zip(self.loc, load.location):
+                    s_.set_model_value(v)
         else:
             self.direction.setCurrentIndex(self.direction.findText("-Y" if project.ndim == 2 else "-Z"))
         self._kind_changed()
         self._direction_changed()
-        if load:
+        self._where_changed()
+        if load and load.location is None:
             self.picker.set_checked(load.dim, load.tags)
-        elif selection and selection[1]:
-            self.picker.set_checked(*selection)
+        elif not load:
+            self.picker.start_with(selection)
         self._finish_layout(self.picker, "Click the points, edges or faces that carry the load in the 3D "
                                          "view (Ctrl+click for several), or tick them in the list.")
         self.layout().insertWidget(1, self.info)
+        self._where_changed()
 
     def _set_direction(self, vec) -> None:
         for i in range(self.direction.count()):
@@ -298,22 +461,83 @@ class LoadDialog(_ItemDialog):
     def _kind_changed(self) -> None:
         kind = self.kind.currentData()
         pressure = kind == "pressure"
+        moment2d = kind == "moment" and self.project.ndim == 2
         self.form.setRowVisible(self.direction, not pressure)
-        self.form.setRowVisible(self.distribution, kind == "force")
+        self.form.setRowVisible(self.where, kind == "force")
+        if kind != "force" and self.where.currentData() == "location":
+            self.where.setCurrentIndex(0)
+        self.form.setRowVisible(self.distribution, kind == "force" and self.where.currentData() == "entities")
+        self.form.labelForField(self.direction).setText("Axis" if kind == "moment" else "Direction")
+        # moments in 2D turn about z: offer counter-clockwise / clockwise only
+        self.direction.blockSignals(True)
+        current = self.direction.currentData()
+        self.direction.clear()
+        if moment2d:
+            self.direction.addItem("Counter-clockwise (+Z)", (0, 0, 1))
+            self.direction.addItem("Clockwise (-Z)", (0, 0, -1))
+        else:
+            for label, vec in self.DIRECTIONS:
+                if self.project.ndim == 2 and vec is not None and vec[2] != 0:
+                    continue
+                self.direction.addItem(label, vec)
+        idx = next((i for i in range(self.direction.count()) if self.direction.itemData(i) == current), 0)
+        self.direction.setCurrentIndex(idx)
+        self.direction.blockSignals(False)
         self._update_custom_row()
-        self.magnitude.setSuffix(" N" if kind == "force" else " MPa")
+        self.magnitude.set_quantity({"force": "force", "bearing": "force", "moment": "moment"}.get(kind, "stress"))
         boundary = DIM_NAMES[self.project.model_dim - 1].lower() + "s"
         texts = {
-            "force": f"Force in N. 'Total': spread uniformly over the selected {boundary} or split "
-                     "equally between points. 'Per item': every selected item gets the full force.",
+            "force": f"Force in {units.unit('force')}. 'Total': spread uniformly over the selected {boundary} "
+                     "or split equally between points. 'Per item': every selected item gets the full force.",
             "pressure": f"Pressure on {boundary}, acting normal to the surface. Positive pushes into "
                         "the part, negative pulls (suction).",
             "traction": f"Force per unit area on {boundary}, in the chosen direction"
-                        + (f" (in 2D it acts on edge length x thickness = {self.project.thickness:g} mm)."
+                        + (f" (in 2D it acts on edge length x thickness = "
+                           f"{units.fmt(self.project.thickness, 'length', 5)})."
                            if self.project.ndim == 2 else "."),
+            "moment": "Moment (torque) about the chosen axis, right-hand rule, acting about the centre of "
+                      "the selected faces / edges / points. It is applied as balanced forces (no net "
+                      "force), so it twists or bends the part without pushing it.",
+            "bearing": f"Bearing load: a pin or bolt pushing on a round hole. Select the inside of the hole "
+                       f"({boundary}); the force acts across the hole and is spread over the half facing "
+                       "the load as a cosine pressure (largest in line with the force, zero at the sides).",
         }
         self.info.setText(texts[kind])
-        self.picker.set_dims(self.project.allowed_dims(kind))
+        dims = self.project.allowed_dims(kind)
+        self.picker.set_dims(dims)
+        if kind == "moment" and not self.picker.checked()[1]:
+            # moments usually act on a face (3D) or an edge (2D)
+            self.picker.dim_combo.setCurrentIndex(self.picker.dims.index(self.project.model_dim - 1))
+
+    def _where_changed(self) -> None:
+        location = self.where.currentData() == "location" and self.kind.currentData() == "force"
+        if not location and getattr(self, "_in_location", False):
+            self._in_location = False
+            self._kind_changed()
+            return
+        self._in_location = location
+        self.form.setRowVisible(self.loc_widget, location)
+        self.form.setRowVisible(self.distribution, self.kind.currentData() == "force" and not location)
+        self.picker.setVisible(not location)
+        if location:
+            self.info.setText(f"Force in {units.unit('force')} at one point of the part: press 'Pick on "
+                              f"model' and click the spot in the 3D view, or type its x, y, z "
+                              f"({units.unit('length')}). It acts at the mesh node nearest to that point.")
+        if getattr(self, "help_label", None) is not None:
+            self.help_label.setVisible(not location)
+        if not location and self.pick_btn.isChecked():
+            self.pick_btn.setChecked(False)
+
+    def set_location(self, x: float, y: float, z: float) -> None:
+        """Called by the main window when a point on the model is clicked in pick mode."""
+        for s_, v in zip(self.loc, (x, y, z)):
+            s_.set_model_value(v)
+        self.pick_btn.setChecked(False)
+
+    def done(self, result: int) -> None:  # leaving the dialog ends point-picking
+        if self.pick_btn.isChecked():
+            self.pick_btn.setChecked(False)
+        super().done(result)
 
     def _direction_changed(self) -> None:
         self._update_custom_row()
@@ -323,17 +547,178 @@ class LoadDialog(_ItemDialog):
         self.form.setRowVisible(self.custom_widget, show)
 
     def _build(self):
-        checked = self.picker.checked()
-        if not checked:
-            raise ValueError("nothing selected")
         kind = self.kind.currentData()
         vec = self.direction.currentData()
         if vec is None:
             vec = tuple(s.value() for s in self.custom)
         name = self.name.text().strip() or (self.old.name if self.old else None)
-        return self.project.make_load(kind, checked[0], checked[1], self.magnitude.value(),
+        if kind == "force" and self.where.currentData() == "location":
+            loc = tuple(s_.model_value() for s_ in self.loc)
+            return self.project.make_load("force", -1, (), self.magnitude.model_value(), vec, name,
+                                          location=loc), self.old
+        checked = self.picker.checked()
+        if not checked or not checked[1]:
+            raise ValueError(_nothing_selected(self.picker.dims))
+        return self.project.make_load(kind, checked[0], checked[1], self.magnitude.model_value(),
                                       None if kind == "pressure" else vec, name,
                                       self.distribution.currentData()), self.old
+
+
+class SplitLineDialog(_ItemDialog):
+    """Add or edit a split line: divide faces (2D: edges) with a plane or a circle."""
+
+    locationModeChanged = QtCore.Signal(bool)
+    pick_prompt = "Click the point on the part that the split line goes through."
+
+    KINDS = [("Plane (straight cut across the faces)", "plane"), ("Circle (round patch on a face)", "circle")]
+    NORMALS = [("X", (1.0, 0.0, 0.0)), ("Y", (0.0, 1.0, 0.0)), ("Z", (0.0, 0.0, 1.0)), ("Custom vector", None)]
+
+    def __init__(self, project: Project, split: SplitLine | None = None, selection=None, parent=None) -> None:
+        super().__init__(project, "Edit split line" if split else "Add split line", parent)
+        self.old = split
+        nd = project.ndim
+        self.name = QtWidgets.QLineEdit(split.name if split else "")
+        self.name.setPlaceholderText("automatic")
+        self.kind = QtWidgets.QComboBox()
+        for label, key in self.KINDS:
+            self.kind.addItem(label, key)
+        self.normal = QtWidgets.QComboBox()
+        for label, vec in self.NORMALS:
+            if nd == 2 and vec is not None and vec[2] != 0:
+                continue
+            self.normal.addItem(f"{label}  (plane {label} = ...)" if vec else label, vec)
+        self.custom = [_spin(v, decimals=4) for v in (1.0, 0.0, 0.0)][:nd]
+        self.custom_widget = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(self.custom_widget)
+        row.setContentsMargins(0, 0, 0, 0)
+        for axis, sp in zip("xyz", self.custom):
+            row.addWidget(QtWidgets.QLabel(axis))
+            row.addWidget(sp)
+        lo, hi = project.bounding_box()
+        mid = (lo + hi) / 2
+        self.point = [UnitSpin(float(v), "length") for v in mid][:nd]
+        self.point_widget = QtWidgets.QWidget()
+        prow = QtWidgets.QHBoxLayout(self.point_widget)
+        prow.setContentsMargins(0, 0, 0, 0)
+        for axis, sp in zip("xyz", self.point):
+            prow.addWidget(QtWidgets.QLabel(axis))
+            prow.addWidget(sp)
+        self.pick_btn = QtWidgets.QPushButton("Pick on model")
+        self.pick_btn.setCheckable(True)
+        self.pick_btn.setToolTip("Then click the spot on the part in the 3D view")
+        self.pick_btn.toggled.connect(self.locationModeChanged.emit)
+        prow.addWidget(self.pick_btn)
+        self.radius = UnitSpin(max(round(float(project.size) / 20, 2), 0.01), "length", minimum=1e-6)
+        self.form.addRow("Name", self.name)
+        self.form.addRow("Type", self.kind)
+        self.form.addRow("Plane normal", self.normal)
+        self.form.addRow("", self.custom_widget)
+        self.form.addRow("Through point", self.point_widget)
+        self.form.addRow("Radius", self.radius)
+        self.info = _help("")
+        self.picker = EntityPicker(project, project.allowed_dims("split"))
+        self.kind.currentIndexChanged.connect(self._kind_changed)
+        self.normal.currentIndexChanged.connect(self._kind_changed)
+        if split:
+            self.kind.setCurrentIndex([k for _, k in self.KINDS].index(split.kind))
+            for sp, v in zip(self.point, split.point):
+                sp.set_model_value(v)
+            if split.normal is not None:
+                i = next((i for i in range(self.normal.count()) if self.normal.itemData(i) is not None
+                          and np.allclose(self.normal.itemData(i), split.normal)), self.normal.count() - 1)
+                self.normal.setCurrentIndex(i)
+                for sp, v in zip(self.custom, split.normal):
+                    sp.setValue(v)
+            if split.radius:
+                self.radius.set_model_value(split.radius)
+            tags = project.split_entities(split)
+            if tags:
+                self.picker.set_checked(split.dim, tags)
+        else:
+            self.picker.start_with(selection)
+        self._kind_changed()
+        boundary = DIM_NAMES[project.model_dim - 1].lower() + "s"
+        self._finish_layout(self.picker, f"Select the {boundary} to split: click them in the 3D view "
+                                         "(Ctrl+click for several) or tick them in the list.")
+        self.layout().insertWidget(1, self.info)
+
+    def _kind_changed(self, *_args) -> None:
+        kind = self.kind.currentData()
+        plane = kind == "plane"
+        self.form.setRowVisible(self.normal, plane)
+        self.form.setRowVisible(self.custom_widget, plane and self.normal.currentData() is None)
+        self.form.setRowVisible(self.radius, not plane)
+        self.form.labelForField(self.point_widget).setText("Through point" if plane else "Centre")
+        two_d = self.project.model_dim == 2
+        if plane:
+            vec = self.normal.currentData()
+            which = ("the plane " + "XYZ"[int(np.argmax(vec))] + " = (that coordinate of the point)") if vec else \
+                "the plane through the point, square to the vector"
+            self.info.setText(f"Divides the selected {'edges' if two_d else 'faces'} where {which} crosses "
+                              "them, so a fixture or load can go on one part only. Use 'Pick on model' to "
+                              "click where the cut should go.")
+        else:
+            self.info.setText("Splits the selected edges where a circle (centre, radius) crosses them." if two_d
+                              else "Cuts a round patch (centre, radius) out of the selected face, e.g. the "
+                                   "footprint of a load pad or bolt head. The circle lies square to the "
+                                   "face at its centre; pick the centre on the face.")
+
+    def set_location(self, x: float, y: float, z: float) -> None:
+        for sp, v in zip(self.point, (x, y, z)):
+            sp.set_model_value(v)
+        self.pick_btn.setChecked(False)
+
+    def done(self, result: int) -> None:
+        if self.pick_btn.isChecked():
+            self.pick_btn.setChecked(False)
+        super().done(result)
+
+    def _build(self):
+        checked = self.picker.checked()
+        if not checked or not checked[1]:
+            raise ValueError(_nothing_selected(self.picker.dims))
+        kind = self.kind.currentData()
+        normal = self.normal.currentData()
+        if kind == "plane" and normal is None:
+            normal = tuple(sp.value() for sp in self.custom)
+        name = self.name.text().strip() or (self.old.name if self.old else None)
+        return self.project.make_split_line(kind, checked[0], checked[1],
+                                            tuple(sp.model_value() for sp in self.point),
+                                            normal if kind == "plane" else None,
+                                            self.radius.model_value() if kind == "circle" else None,
+                                            name), self.old
+
+
+class MeshControlDialog(_ItemDialog):
+    """Add or edit a mesh control: smaller elements on chosen points, edges or faces."""
+
+    def __init__(self, project: Project, control: MeshControl | None = None, selection=None, parent=None) -> None:
+        super().__init__(project, "Edit mesh control" if control else "Add mesh control", parent)
+        self.old = control
+        self.name = QtWidgets.QLineEdit(control.name if control else "")
+        self.name.setPlaceholderText("automatic")
+        coarse = project.mesh_settings.size or project.default_mesh_size()
+        self.size = UnitSpin(control.size if control else coarse / 4, "length", minimum=1e-6)
+        self.form.addRow("Name", self.name)
+        self.form.addRow("Element size", self.size)
+        self.picker = EntityPicker(project, project.allowed_dims("control"))
+        if control:
+            self.picker.set_checked(control.dim, control.tags)
+        else:
+            self.picker.start_with(selection)
+        self._finish_layout(self.picker, "Select where the mesh should be finer: click points, edges or faces "
+                                         "in the 3D view (Ctrl+click for several) or tick them in the list.")
+        self.layout().insertWidget(1, _help(
+            f"Elements of this size on and next to the selection, growing smoothly to the model's element "
+            f"size ({units.fmt(coarse, 'length', 4)}) further away - like a SolidWorks mesh control. Use it "
+            "at holes, fillets and other places where the stress changes quickly. Mesh again to apply it."))
+
+    def _build(self):
+        checked = self.picker.checked()
+        if not checked or not checked[1]:
+            raise ValueError(_nothing_selected(self.picker.dims))
+        name = self.name.text().strip() or (self.old.name if self.old else None)
+        return self.project.make_mesh_control(checked[0], checked[1], self.size.model_value(), name), self.old
 
 
 # ---------------------------------------------------------------------------
@@ -347,18 +732,22 @@ class CustomMaterialDialog(QtWidgets.QDialog):
         self.setWindowTitle("New custom material")
         form = QtWidgets.QFormLayout(self)
         self.name = QtWidgets.QLineEdit()
-        self.E = _spin(200000, minimum=0, decimals=1, suffix=" MPa")
+        self.E = UnitSpin(200000, "stress", minimum=0, decimals=1)
         self.nu = _spin(0.30, minimum=-0.99, maximum=0.499, decimals=4)
-        self.sy = _spin(250, minimum=0, decimals=1, suffix=" MPa")
+        self.sy = UnitSpin(250, "stress", minimum=0, decimals=1)
         self.use_g = QtWidgets.QCheckBox("Enter shear modulus G (otherwise E/(2(1+ν)))")
-        self.G = _spin(76923.1, minimum=0, decimals=1, suffix=" MPa")
+        self.G = UnitSpin(76923.1, "stress", minimum=0, decimals=1)
         self.G.setEnabled(False)
         self.use_g.toggled.connect(self.G.setEnabled)
         self.desc = QtWidgets.QLineEdit()
         self.use_rho = QtWidgets.QCheckBox("Enter density (needed for gravity)")
-        self.rho = _spin(7850, minimum=1e-6, decimals=1, suffix=" kg/m³")
+        self.rho = UnitSpin(7850, "density", minimum=1e-9, decimals=6 if units.is_us() else 1)
         self.rho.setEnabled(False)
         self.use_rho.toggled.connect(self.rho.setEnabled)
+        self.use_alpha = QtWidgets.QCheckBox("Enter thermal expansion (needed for a temperature change)")
+        self.alpha = UnitSpin(12e-6, "expansion", minimum=1e-9, maximum=1e-3, decimals=9)
+        self.alpha.setEnabled(False)
+        self.use_alpha.toggled.connect(self.alpha.setEnabled)
         form.addRow("Name", self.name)
         form.addRow("Elastic modulus E", self.E)
         form.addRow("Poisson's ratio ν", self.nu)
@@ -367,6 +756,8 @@ class CustomMaterialDialog(QtWidgets.QDialog):
         form.addRow("Shear modulus G", self.G)
         form.addRow(self.use_rho)
         form.addRow("Density ρ", self.rho)
+        form.addRow(self.use_alpha)
+        form.addRow("Expansion α", self.alpha)
         form.addRow("Notes", self.desc)
         self.error = QtWidgets.QLabel()
         self.error.setStyleSheet("color: #c0392b;")
@@ -382,11 +773,12 @@ class CustomMaterialDialog(QtWidgets.QDialog):
         try:
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
-                self.material = Material(self.name.text().strip(), E=self.E.value(), nu=self.nu.value(),
-                                         yield_strength=self.sy.value(),
-                                         G=self.G.value() if self.use_g.isChecked() else None,
+                self.material = Material(self.name.text().strip(), E=self.E.model_value(), nu=self.nu.value(),
+                                         yield_strength=self.sy.model_value(),
+                                         G=self.G.model_value() if self.use_g.isChecked() else None,
                                          description=self.desc.text().strip() or "custom",
-                                         density=self.rho.value() if self.use_rho.isChecked() else None)
+                                         density=self.rho.model_value() if self.use_rho.isChecked() else None,
+                                         alpha=self.alpha.model_value() if self.use_alpha.isChecked() else None)
         except ValueError as exc:
             self.error.setText(str(exc))
             return
@@ -400,7 +792,7 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
 
     assigned = QtCore.Signal(object)
 
-    COLUMNS = ["Material", "E", "ν", "G", "Yield strength", "Density", "Condition"]
+    COLUMNS = ["Material", "E", "ν", "G", "Yield strength", "Density", "α", "Condition"]
 
     def __init__(self, project: Project, parent=None) -> None:
         super().__init__(parent)
@@ -411,7 +803,7 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
         top.addWidget(QtWidgets.QLabel("Units:"))
         self.units = QtWidgets.QComboBox()
         self.units.addItems(list(STRESS_UNITS))
-        self.units.setCurrentText("MPa")
+        self.units.setCurrentText(units.unit("stress"))
         top.addWidget(self.units)
         top.addStretch(1)
         self.current = QtWidgets.QLabel()
@@ -425,7 +817,8 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
         self.table.setAlternatingRowColors(True)
         self.table.doubleClicked.connect(self._assign)
         layout.addWidget(self.table, 1)
-        layout.addWidget(_help("Typical room-temperature values (MatWeb / ASM). G = E / (2(1+ν)); density is used for gravity. "
+        layout.addWidget(_help("Typical room-temperature values (MatWeb / ASM). G = E / (2(1+ν)); density is used for gravity, "
+                               "thermal expansion α for a temperature change. "
                                "Units of the solver: mm, N, MPa. Double-click a row to assign it."))
         buttons = QtWidgets.QHBoxLayout()
         self.new_btn = QtWidgets.QPushButton("New custom material...")
@@ -441,8 +834,12 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
         self.assign_btn.clicked.connect(self._assign)
         close.clicked.connect(self.accept)
         self.units.currentTextChanged.connect(self._fill)
-        self._fill()
         self.resize(820, 460)
+        self._fill()
+
+    def showEvent(self, e: QtGui.QShowEvent) -> None:
+        super().showEvent(e)
+        _fit_table(self, self.table)
 
     def materials(self) -> list[Material]:
         return list(MATERIAL_LIBRARY.values()) + list(self.project.custom_materials)
@@ -452,22 +849,26 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
         mats = self.materials()
         self.table.setRowCount(len(mats))
         self.table.setHorizontalHeaderLabels(
-            [c if c in ("Material", "ν", "Condition") else ("Density (kg/m³)" if c == "Density" else f"{c} ({unit})")
+            [c if c in ("Material", "ν", "Condition") else (f"Density ({units.unit('density')})" if c == "Density"
+                                                           else f"α ({units.unit('expansion')})" if c == "α"
+                                                           else f"{c} ({unit})")
              for c in self.COLUMNS])
         for r, m in enumerate(mats):
             v = m.in_units(unit)
             cells = [m.name, _fmt(v["E"]), f"{m.nu:g}", _fmt(v["G"]), _fmt(v["yield_strength"]),
-                     f"{m.density:,.0f}" if m.density else "-", m.description]
+                     (f"{units.to_display(m.density, 'density'):.4g}" if units.is_us() else f"{m.density:,.0f}")
+                     if m.density else "-",
+                     f"{units.to_display(m.alpha, 'expansion'):.3g}" if m.alpha else "-", m.description]
             for c, text in enumerate(cells):
                 item = QtWidgets.QTableWidgetItem(text)
-                if 1 <= c <= 5:
+                if 1 <= c <= 6:
                     item.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
                 if m is self.project.material:
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
                 self.table.setItem(r, c, item)
-        self.table.resizeColumnsToContents()
+        _fit_table(self, self.table)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.current.setText(f"Assigned: <b>{self.project.material.name}</b>" if self.project.material
                              else "Assigned: <i>none</i>")
@@ -488,6 +889,26 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
         self.project.set_material(m)
         self.assigned.emit(m)
         self._fill()
+
+
+def _fit_table(dialog: QtWidgets.QDialog, table: QtWidgets.QTableWidget, pad: int = 18) -> None:
+    """Size the columns to their text plus padding, and widen the dialog to show them all.
+
+    Run it again once the dialog is shown: before that the style's cell padding is not known
+    yet and the columns come out too narrow (text cut off with '...').
+    """
+    table.resizeColumnsToContents()
+    for c in range(table.columnCount()):
+        table.setColumnWidth(c, table.columnWidth(c) + pad)
+    need = (sum(table.columnWidth(c) for c in range(table.columnCount()))
+            + table.verticalScrollBar().sizeHint().width() + 2 * table.frameWidth())
+    margins = dialog.layout().contentsMargins() if dialog.layout() else QtCore.QMargins()
+    need += margins.left() + margins.right()
+    screen = dialog.screen()
+    if screen is not None:
+        need = min(need, screen.availableGeometry().width() - 40)
+    if need > dialog.width():
+        dialog.resize(need, dialog.height())
 
 
 def _fmt(v: float) -> str:
@@ -511,11 +932,11 @@ class MeshDialog(QtWidgets.QDialog):
         s = project.mesh_settings
         form = QtWidgets.QFormLayout(self)
         t = project.characteristic_thickness()
-        self.auto = QtWidgets.QCheckBox(f"Automatic ({project.default_mesh_size():g} mm)")
-        self.auto.setToolTip(f"Half the part's typical section thickness (~{t:.3g} mm), so there are "
-                             "about 2 elements through the thinnest sections.")
+        self.auto = QtWidgets.QCheckBox(f"Automatic ({units.fmt(project.default_mesh_size(), 'length', 4)})")
+        self.auto.setToolTip(f"Half the part's typical section thickness (~{units.fmt(t, 'length', 3)}), so "
+                             "there are about 2 elements through the thinnest sections.")
         self.auto.setChecked(s.size is None)
-        self.size = _spin(s.size or project.default_mesh_size(), minimum=1e-6, decimals=4, suffix=" mm")
+        self.size = UnitSpin(s.size or project.default_mesh_size(), "length", minimum=1e-6)
         self.size.setEnabled(s.size is not None)
         self.auto.toggled.connect(lambda on: self.size.setEnabled(not on))
         self.order = QtWidgets.QComboBox()
@@ -531,8 +952,10 @@ class MeshDialog(QtWidgets.QDialog):
         form.addRow("Max element size", self.size)
         form.addRow("Element order", self.order)
         form.addRow("2D element shape", self.shape)
-        form.addRow(_help(f"Typical section thickness ≈ {t:.3g} mm. Use quadratic elements and about "
-                          "2 or more elements through the thickness for accurate bending."))
+        form.addRow(_help(f"Typical section thickness ≈ {units.fmt(t, 'length', 3)}. Use quadratic elements "
+                          "and about 2 or more elements through the thickness for accurate bending."
+                          + (f" {len(project.mesh_controls)} mesh control(s) make it finer in places."
+                             if project.mesh_controls else " Model > Mesh control makes it finer in places.")))
         if project.is_mesh_only:
             form.addRow(_help("This model was opened from a .msh file: its mesh is used as it is "
                               "(only the order can be raised)."))
@@ -544,7 +967,7 @@ class MeshDialog(QtWidgets.QDialog):
         form.addRow(buttons)
 
     def settings(self) -> MeshSettings:
-        return MeshSettings(size=None if self.auto.isChecked() else self.size.value(),
+        return MeshSettings(size=None if self.auto.isChecked() else self.size.model_value(),
                             order=self.order.currentData(), quads=bool(self.shape.currentData()))
 
 
@@ -562,7 +985,7 @@ class NewShapeDialog(QtWidgets.QDialog):
             form = QtWidgets.QFormLayout(page)
             self.fields[key] = {}
             for name, text, default in spec:
-                s = _spin(default, minimum=1e-6, decimals=3, suffix=" mm")
+                s = UnitSpin(default, "length", minimum=1e-6, decimals=4 if units.is_us() else 3)
                 form.addRow(text.replace(" (mm)", ""), s)
                 self.fields[key][name] = s
             self.stack.addWidget(page)
@@ -577,7 +1000,7 @@ class NewShapeDialog(QtWidgets.QDialog):
 
     def shape(self) -> tuple[str, dict[str, float]]:
         key = self.kind.currentData()
-        return key, {name: s.value() for name, s in self.fields[key].items()}
+        return key, {name: s.model_value() for name, s in self.fields[key].items()}
 
 
 class ModelSettingsDialog(QtWidgets.QDialog):
@@ -587,7 +1010,7 @@ class ModelSettingsDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.setWindowTitle("Model settings")
         form = QtWidgets.QFormLayout(self)
-        self.thickness = _spin(project.thickness, minimum=1e-9, decimals=4, suffix=" mm")
+        self.thickness = UnitSpin(project.thickness, "length", minimum=1e-9)
         self.plane = QtWidgets.QComboBox()
         self.plane.addItem("Plane stress (thin plate)", "stress")
         self.plane.addItem("Plane strain (long body)", "strain")
@@ -601,11 +1024,11 @@ class ModelSettingsDialog(QtWidgets.QDialog):
         form.addRow(buttons)
 
     def values(self) -> tuple[float, str]:
-        return self.thickness.value(), self.plane.currentData()
+        return self.thickness.model_value(), self.plane.currentData()
 
 
 class SolveDialog(QtWidgets.QDialog):
-    """Options for the static solve: gravity (rho g body force)."""
+    """Options for the static solve: gravity (rho g body force) and a uniform temperature change."""
 
     DIRECTIONS = [("-Y", (0, -1, 0)), ("+Y", (0, 1, 0)), ("-X", (-1, 0, 0)), ("+X", (1, 0, 0)),
                   ("-Z", (0, 0, -1)), ("+Z", (0, 0, 1))]
@@ -617,7 +1040,8 @@ class SolveDialog(QtWidgets.QDialog):
         form = QtWidgets.QFormLayout(self)
         m = project.material
         lines = [f"<b>{project.name}</b> ({project.model_dim}D"
-                 + (f", plane {project.plane}, thickness {project.thickness:g} mm" if project.model_dim == 2 else "")
+                 + (f", plane {project.plane}, thickness {units.fmt(project.thickness, 'length', 5)}"
+                    if project.model_dim == 2 else "")
                  + ")",
                  f"Material: {m.name if m else '<i>none</i>'}",
                  f"{len(project.fixtures)} fixture(s), {len(project.loads)} load(s)",
@@ -639,16 +1063,33 @@ class SolveDialog(QtWidgets.QDialog):
             self.direction.addItem(label, vec)
             if all(abs(a - b) < 1e-9 for a, b in zip(vec, current)):
                 self.direction.setCurrentIndex(self.direction.count() - 1)
-        self.g = _spin(project.gravity_magnitude, minimum=1e-6, decimals=5, suffix=" m/s²")
+        self.g = UnitSpin(project.gravity_magnitude, "acceleration", minimum=1e-6, decimals=5)
         form.addRow(self.gravity)
         form.addRow("Gravity direction", self.direction)
         form.addRow("g", self.g)
         for w in (self.direction, self.g):
             w.setEnabled(self.gravity.isChecked())
             self.gravity.toggled.connect(w.setEnabled)
+        alpha = m.alpha if m else None
+        self.thermal = QtWidgets.QCheckBox("Temperature change (thermal expansion, α·ΔT)")
+        self.thermal.setChecked(bool(project.delta_T))
+        self.thermal.setEnabled(alpha is not None or bool(project.delta_T))
+        if alpha is None and m is not None:
+            self.thermal.setToolTip(f"{m.name} has no thermal expansion coefficient")
+        self.delta_T = UnitSpin(project.delta_T or 50.0, "temperature_change", minimum=-2000, maximum=2000,
+                                decimals=3)
+        alpha_text = (f"α = {units.to_display(alpha, 'expansion'):.4g} {units.unit('expansion')}"
+                      if alpha is not None else "the material has no α")
+        self.alpha_label = QtWidgets.QLabel(alpha_text)
+        form.addRow(self.thermal)
+        form.addRow("ΔT (whole part)", self.delta_T)
+        form.addRow("", self.alpha_label)
+        self.delta_T.setEnabled(self.thermal.isChecked())
+        self.thermal.toggled.connect(self.delta_T.setEnabled)
         form.addRow(_help("Static linear-elastic solve: equilibrium (weak form, element by element), "
-                          "strain-displacement, Hooke's law; then equilibrium and compatibility "
-                          "checks. Thermal strain uses ΔT = 0."))
+                          "strain-displacement, Hooke's law with thermal strain α·ΔT; then equilibrium "
+                          "and compatibility checks. A free part only grows with ΔT; supports that stop "
+                          "it growing cause thermal stress."))
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Cancel)
         self.solve_btn = buttons.addButton("Solve", QtWidgets.QDialogButtonBox.AcceptRole)
         self.solve_btn.setDefault(True)
@@ -657,7 +1098,66 @@ class SolveDialog(QtWidgets.QDialog):
         form.addRow(buttons)
 
     def apply(self) -> None:
-        self.project.set_gravity(self.gravity.isChecked(), self.direction.currentData(), self.g.value())
+        self.project.set_gravity(self.gravity.isChecked(), self.direction.currentData(), self.g.model_value())
+        dt = self.delta_T.model_value() if self.thermal.isChecked() else 0.0
+        if dt != self.project.delta_T:
+            self.project.set_temperature_change(dt)
+
+
+class VerificationDialog(QtWidgets.QDialog):
+    """Results of the verification benchmarks (``python -m fea verify``) as a table."""
+
+    COLUMNS = ["Case", "Quantity", "Expected", "FEA", "Unit", "Error %", "Limit %", "Result", "Reference"]
+
+    def __init__(self, checks: list[dict], parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Verification benchmarks")
+        layout = QtWidgets.QVBoxLayout(self)
+        failed = [c for c in checks if not c["passed"]]
+        self.summary = QtWidgets.QLabel(
+            f"<b>{len(checks) - len(failed)} of {len(checks)} checks passed.</b> Each benchmark is built, "
+            "meshed and solved like a model in the app, then compared with its hand calculation. Constant "
+            "stress states and force totals must match to round-off; beam theory, Heywood's Kt and Lamé to "
+            "a few percent (theory approximations plus mesh error).")
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.table = QtWidgets.QTableWidget(len(checks), len(self.COLUMNS))
+        self.table.setHorizontalHeaderLabels(self.COLUMNS)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        dark = self.palette().color(QtGui.QPalette.Base).lightness() < 128
+        good, bad = ("#3fb950", "#ff7b72") if dark else ("#0a7a1e", "#b3261e")
+        for r, c in enumerate(checks):
+            cells = [c["case"], c["quantity"], f"{c['expected']:.6g}", f"{c['computed']:.6g}", c["unit"],
+                     f"{c['error_percent']:.3g}", f"{c['tolerance']:g}", "pass" if c["passed"] else "FAIL",
+                     c["reference"]]
+            for col, text in enumerate(cells):
+                item = QtWidgets.QTableWidgetItem(text)
+                if 2 <= col <= 6:
+                    item.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+                if col == 7:
+                    item.setForeground(QtGui.QColor(good if c["passed"] else bad))
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                self.table.setItem(r, col, item)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.table, 1)
+        text = "\t".join(self.COLUMNS) + "\n" + "\n".join(
+            "\t".join(self.table.item(r, col).text() for col in range(len(self.COLUMNS)))
+            for r in range(len(checks)))
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        copy = buttons.addButton("Copy table", QtWidgets.QDialogButtonBox.ActionRole)
+        copy.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(text))
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.resize(1100, 480)
+        _fit_table(self, self.table)
+
+    def showEvent(self, e: QtGui.QShowEvent) -> None:
+        super().showEvent(e)
+        _fit_table(self, self.table)
 
 
 class ReportDialog(QtWidgets.QDialog):
@@ -701,7 +1201,7 @@ class ConvergenceDialog(QtWidgets.QDialog):
         self.max_el = QtWidgets.QSpinBox()
         self.max_el.setRange(1000, 2_000_000)
         self.max_el.setSingleStep(10_000)
-        self.max_el.setValue(60_000 if project.model_dim == 3 else 40_000)
+        self.max_el.setValue(40_000)
         self.c_disp = QtWidgets.QCheckBox("Max displacement")
         self.c_energy = QtWidgets.QCheckBox("Strain energy")
         self.c_stress = QtWidgets.QCheckBox("Max von Mises stress")
@@ -756,8 +1256,9 @@ class ConvergenceResultsDialog(QtWidgets.QDialog):
                                    else "<b style='color:#dc3c3d'>Not converged</b>: ") + study.reason)
         status.setWordWrap(True)
         layout.addWidget(status)
-        cols = ["Iteration", "Elements", "Unknowns", "Max |u| (mm)", "Δ", "Strain energy (N·mm)", "Δ",
-                "Max von Mises (MPa)", "Δ", "Est. error (%)", "Time (s)"]
+        L, E, S = units.unit("length"), units.unit("energy"), units.unit("stress")
+        cols = ["Iteration", "Elements", "Unknowns", f"Max |u| ({L})", "Δ", f"Strain energy ({E})", "Δ",
+                f"Max von Mises ({S})", "Δ", "Est. error (%)", "Time (s)"]
         table = QtWidgets.QTableWidget(len(study.steps), len(cols))
         table.setHorizontalHeaderLabels(cols)
         table.verticalHeader().setVisible(False)
@@ -766,9 +1267,11 @@ class ConvergenceResultsDialog(QtWidgets.QDialog):
         def pct(x):
             return "" if x is None else f"{100 * x:.2f} %"
         for r, s in enumerate(study.steps):
-            cells = [str(s.iteration), f"{s.n_elements:,}", f"{s.dofs:,}", f"{s.max_displacement:.6g}",
-                     pct(s.change_displacement), f"{s.strain_energy:.6g}", pct(s.change_energy),
-                     f"{s.max_von_mises:.5g}", pct(s.change_von_mises), f"{s.error_percent:.2f}", f"{s.seconds:.1f}"]
+            cells = [str(s.iteration), f"{s.n_elements:,}", f"{s.dofs:,}",
+                     f"{units.to_display(s.max_displacement, 'length'):.6g}", pct(s.change_displacement),
+                     f"{units.to_display(s.strain_energy, 'energy'):.6g}", pct(s.change_energy),
+                     f"{units.to_display(s.max_von_mises, 'stress'):.5g}", pct(s.change_von_mises),
+                     f"{s.error_percent:.2f}", f"{s.seconds:.1f}"]
             for c, text in enumerate(cells):
                 item = QtWidgets.QTableWidgetItem(text)
                 item.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
@@ -794,9 +1297,12 @@ class ConvergenceResultsDialog(QtWidgets.QDialog):
 
         ink, muted, grid, series = "#30343b", "#6b7078", "#e3e6ea", "#257de0"
         x = [s.dofs for s in study.steps]
-        panels = [("Max displacement (mm)", [s.max_displacement for s in study.steps]),
-                  ("Strain energy (N·mm)", [s.strain_energy for s in study.steps]),
-                  ("Max von Mises stress (MPa)", [s.max_von_mises for s in study.steps]),
+        panels = [(f"Max displacement ({units.unit('length')})",
+                   [units.to_display(s.max_displacement, "length") for s in study.steps]),
+                  (f"Strain energy ({units.unit('energy')})",
+                   [units.to_display(s.strain_energy, "energy") for s in study.steps]),
+                  (f"Max von Mises stress ({units.unit('stress')})",
+                   [units.to_display(s.max_von_mises, "stress") for s in study.steps]),
                   ("Estimated error (%)", [s.error_percent for s in study.steps])]
         fig = Figure(figsize=(10, 5.6), dpi=100, facecolor="white", layout="constrained")
         axes = fig.subplots(2, 2)
@@ -815,3 +1321,132 @@ class ConvergenceResultsDialog(QtWidgets.QDialog):
                         fontsize=8.5, color=ink)
             ax.margins(x=0.12, y=0.18)
         return FigureCanvasQTAgg(fig)
+
+
+class GraphDialog(QtWidgets.QDialog):
+    """Graph of a result along the part: e.g. the deflection curve of a beam.
+
+    The part is cut into slices along the chosen axis; each point of the graph is one slice
+    (by default the value with the largest magnitude in it, which gives the deflection curve).
+    """
+
+    STATS = [("Largest magnitude (keeps sign)", "absmax"), ("Average", "mean"),
+             ("Maximum", "max"), ("Minimum", "min")]
+
+    def __init__(self, result, parent=None) -> None:
+        super().__init__(parent)
+        self.result = result
+        self.setWindowTitle("Result graph")
+        layout = QtWidgets.QVBoxLayout(self)
+        controls = QtWidgets.QHBoxLayout()
+        self.quantity = QtWidgets.QComboBox()
+        self.quantity.addItems(result.available_fields())
+        self.axis = QtWidgets.QComboBox()
+        axes = "XYZ"[: result.ndim]
+        self.axis.addItems([f"along {a}" for a in axes])
+        mesh = result.mesh
+        ext = np.ptp(mesh.nodes[:, : result.ndim], axis=0)
+        self.axis.setCurrentIndex(int(np.argmax(ext)))
+        comps = [f"Displacement {a}" for a in axes]
+        biggest = max(comps, key=lambda c: float(np.abs(result.field(c)).max()))
+        self.quantity.setCurrentText(biggest)
+        self.stat = QtWidgets.QComboBox()
+        for label, key in self.STATS:
+            self.stat.addItem(label, key)
+        self.slices = QtWidgets.QSpinBox()
+        self.slices.setRange(5, 500)
+        self.slices.setValue(60)
+        self.slices.setSuffix(" slices")
+        for w, lab in ((self.quantity, "Show"), (self.axis, ""), (self.stat, "Per slice"), (self.slices, "")):
+            if lab:
+                controls.addWidget(QtWidgets.QLabel(lab))
+            controls.addWidget(w)
+        controls.addStretch(1)
+        layout.addLayout(controls)
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
+        from matplotlib.figure import Figure
+
+        self.figure = Figure(figsize=(8.5, 4.6), dpi=100, facecolor="white", layout="constrained")
+        self.canvas = FigureCanvasQTAgg(self.figure)
+        layout.addWidget(NavigationToolbar2QT(self.canvas, self))
+        layout.addWidget(self.canvas, 1)
+        self.note = _help("")
+        layout.addWidget(self.note)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        export = buttons.addButton("Export CSV...", QtWidgets.QDialogButtonBox.ActionRole)
+        export.clicked.connect(self._export)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        for w in (self.quantity, self.axis, self.stat):
+            w.currentIndexChanged.connect(self._draw)
+        self.slices.valueChanged.connect(self._draw)
+        self.resize(980, 640)
+        self._draw()
+
+    def curve(self) -> tuple[np.ndarray, np.ndarray]:
+        """(slice centre positions, statistic of the quantity in each slice)."""
+        r = self.result
+        q = self.quantity.currentText()
+        x = units.to_display(r.mesh.nodes[:, self.axis.currentIndex()], "length")
+        v = units.to_display(np.asarray(r.field(q), dtype=float), units.field_quantity(q))
+        used = np.zeros(r.mesh.n_nodes, dtype=bool)
+        for b in r.mesh.domain_blocks():
+            used[b.connectivity.ravel()] = True
+        x, v = x[used & np.isfinite(v)], v[used & np.isfinite(v)]
+        n = self.slices.value()
+        edges = np.linspace(x.min(), x.max(), n + 1)
+        which = np.clip(np.digitize(x, edges) - 1, 0, n - 1)
+        stat = self.stat.currentData()
+        pos, val = [], []
+        for k in range(n):
+            vk = v[which == k]
+            if vk.size == 0:
+                continue
+            pos.append((edges[k] + edges[k + 1]) / 2)
+            if stat == "absmax":
+                val.append(vk[np.argmax(np.abs(vk))])
+            else:
+                val.append(getattr(np, stat)(vk))
+        return np.asarray(pos), np.asarray(val)
+
+    def _draw(self, *_args) -> None:
+        pos, val = self.curve()
+        q = self.quantity.currentText()
+        unit = units.unit(units.field_quantity(q))
+        axis = "XYZ"[self.axis.currentIndex()]
+        ink, muted, grid, series = "#30343b", "#6b7078", "#e3e6ea", "#257de0"
+        self.figure.clear()
+        ax = self.figure.add_subplot(111)
+        ax.plot(pos, val, color=series, linewidth=2, marker="o", markersize=4.5,
+                markeredgecolor="white", markeredgewidth=0.8)
+        if val.size and val.min() < 0 < val.max():
+            ax.axhline(0, color=muted, linewidth=0.8)
+        ax.set_title(f"{q} along {axis}", loc="left", fontsize=11, color=ink)
+        ax.set_xlabel(f"position {axis} ({units.unit('length')})", fontsize=9, color=muted)
+        ax.set_ylabel(f"{q}" + (f" ({unit})" if unit else ""), fontsize=9, color=muted)
+        ax.tick_params(colors=muted, labelsize=8.5)
+        ax.grid(True, color=grid, linewidth=0.8)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            ax.spines[side].set_color(grid)
+        if val.size:
+            k = int(np.argmax(np.abs(val)))
+            ax.annotate(f"{val[k]:.4g}{(' ' + unit) if unit else ''} at {axis} = {pos[k]:.4g}",
+                        (pos[k], val[k]), textcoords="offset points", xytext=(8, 8), fontsize=9, color=ink)
+        self.canvas.draw_idle()
+        self.note.setText(f"Each point is one of {self.slices.value()} slices along {axis}; the value is the "
+                          f"{self.stat.currentText().lower()} of the nodes in that slice.")
+
+    def _export(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export graph data", "graph.csv", "CSV (*.csv)")
+        if not path:
+            return
+        pos, val = self.curve()
+        axis = "XYZ"[self.axis.currentIndex()]
+        with open(path, "w", encoding="utf-8") as f:
+            q = self.quantity.currentText()
+            u = units.unit(units.field_quantity(q))
+            f.write(f"position_{axis}_{units.unit('length')},{q}" + (f" ({u})" if u else "") + "\n")
+            for a, b in zip(pos, val):
+                f.write(f"{a:.9g},{b:.9g}\n")

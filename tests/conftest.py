@@ -18,6 +18,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 os.environ["MPLBACKEND"] = "Agg"
+# the GUI keeps recent files / units in this file instead of the user's registry settings
+import tempfile  # noqa: E402
+
+os.environ["FEA_APP_SETTINGS"] = os.path.join(tempfile.mkdtemp(prefix="fea-tests-"), "settings.ini")
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:

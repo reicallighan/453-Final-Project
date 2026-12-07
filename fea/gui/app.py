@@ -31,7 +31,7 @@ def _fatal_message(text: str) -> None:
     try:
         from PySide6 import QtWidgets
 
-        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])  # noqa: F841 (keep it alive)
         QtWidgets.QMessageBox.critical(None, "MEGN453 FEA", text)
         return
     except Exception:
@@ -71,6 +71,16 @@ def run(path: str | None = None, *, smoke_test: bool = False) -> int:
         box.exec()
 
     sys.excepthook = excepthook
+    from . import app_settings, units
+
+    if smoke_test:   # never touch the user's settings (recent files, units)
+        import tempfile
+
+        os.environ["FEA_APP_SETTINGS"] = os.path.join(tempfile.mkdtemp(prefix="fea-smoke-"), "settings.ini")
+    try:
+        units.set_system(app_settings.value("units", "SI", str))
+    except Exception:
+        pass
     window = MainWindow()
     if smoke_test:   # check an installation: model, mesh, solve, results view, charts - then quit
         from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg  # noqa: F401 (charts)
@@ -92,6 +102,7 @@ def run(path: str | None = None, *, smoke_test: bool = False) -> int:
         window.viewer.show_result(result, "von Mises stress")
         app.processEvents()
         ok = p.mesh is not None and bool(window.viewer.plotter.scalar_bars)
+        window._ask_to_save = False
         window.close()
         print("FEA app smoke test:", "OK" if ok else "FAILED")
         return 0 if ok else 1

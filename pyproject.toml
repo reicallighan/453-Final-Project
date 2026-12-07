@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "megn453-fea"
-version = "0.1.0"
-description = "MEGN453 final project: a Python finite-element solver (stage 1: Gmsh access and mesh import)"
+version = "0.2.0"
+description = "MEGN453 final project: a Python linear-elastic finite-element solver with a Gmsh-based desktop app"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
