@@ -239,7 +239,7 @@ convergence study **Stop**s after the mesh it is working on and keeps the finest
     when the stress goes past yield somewhere, and a red note below the bar then gives the
     largest stress (*Max 282 MPa exceeds the yield strength 250 MPa*). Below yield, the note
     gives the factor of safety instead. With several materials there is a line per yield
-    strength (*Yield Steel 250*), and the note compares each material's own peak stress with
+    strength (*Yield 100*, *Yield 250*), and the note compares each material's own peak stress with
     its own yield.
   - **Factor of safety = 1 on the legend:** when showing the factor of safety, a line marks
     1 on the colour bar if some of the part is below it (yielding), and the note gives the

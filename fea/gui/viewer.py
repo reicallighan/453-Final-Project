@@ -690,11 +690,6 @@ class ModelViewer(QtWidgets.QWidget):
     YIELD_FIELDS = ("von Mises stress", "Tresca stress")
 
     @staticmethod
-    def _short_name(name: str) -> str:
-        """'Structural Steel ASTM A36' -> 'A36' (for labels on the colour bar)."""
-        return name.split()[-1] if name.split() else name
-
-    @staticmethod
     def _limits(result, field: str, values) -> dict | None:
         """Where yielding starts on the colour bar of ``field`` (display units), and a note.
 
@@ -726,11 +721,8 @@ class ModelViewer(QtWidgets.QWidget):
             rows.append((float(v.max()) / sy, float(v.max()), sy, m))
         if not rows:
             return None
-        lines: dict[float, str] = {}
-        single = len({r[2] for r in rows}) == 1
-        for _, _, sy, m in rows:
-            label = f"Yield {sy:.3g}" if single else f"Yield {ModelViewer._short_name(m.name)} {sy:.3g}"
-            lines[sy] = label if sy not in lines else f"Yield {sy:.3g}"
+        # labelled by value only: names are long and the bar is narrow (the note names the material)
+        lines = {sy: f"Yield {sy:.3g}" for _, _, sy, _ in rows}
         ratio, vmax, sy, m = max(rows, key=lambda r: r[0])
         exceeded = ratio > 1.0
         if len(rows) == 1:
