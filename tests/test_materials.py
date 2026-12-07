@@ -74,7 +74,7 @@ def test_get_material_passes_material_through():
 
 def test_list_materials():
     names = list_materials()
-    assert len(names) == len(MATERIAL_LIBRARY) == 10
+    assert len(names) == len(MATERIAL_LIBRARY) == 11
     assert "Steel AISI 1018" in names
 
 

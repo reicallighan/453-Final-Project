@@ -116,11 +116,11 @@ def test_material_dialog_assigns(window, app):
 
     window.project.new_shape("box")
     dlg = MaterialLibraryDialog(window.project, window)
-    dlg.table.selectRow(4)
+    assert dlg.select("Aluminum 6061-T6")
     dlg._assign()
     assert window.project.material.name == "Aluminum 6061-T6"
     dlg.units.setCurrentText("GPa")
-    assert dlg.table.item(4, 1).text() == "68.9"
+    assert dlg.table.item(0, 1).text() == "68.9"            # elastic modulus
     dlg.close()
 
 

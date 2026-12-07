@@ -171,9 +171,28 @@ Red arrows show loads; a moment shows as arrows circling its axis.
 
 ![Material library](docs/images/3_material_library.png)
 
-Open **Material library**, pick a row and click **Assign to model**. You can switch units
-(MPa, GPa, psi, ksi). **New custom material...** adds your own (E, ν, yield, density
-if you want gravity, and thermal expansion α if you want a temperature change).
+Open **Material library**. It works like SolidWorks' material dialog: libraries and their
+categories (Steel, Iron, Aluminium Alloys, ...) on the left, with a **Search** box, and the
+selected material's properties on the right. Pick a material and click **Apply** (or
+double-click it). You can switch the stress units (MPa, GPa, psi, ksi).
+
+- **Built-in materials:** common steels, aluminium, copper and titanium alloys with typical
+  handbook values. They are there on every PC.
+- **SOLIDWORKS Materials, SOLIDWORKS DIN Materials, ...:** on a PC with SolidWorks installed, the
+  app reads SolidWorks' own material libraries, so you can pick exactly the material your
+  SolidWorks study uses (for example *6063-T6* or *6061-T6 (SS)*) with the same values.
+  SolidWorks' custom material libraries are not read. Greyed materials cannot be used (the
+  tooltip says why, e.g. no elastic modulus). For a material that has no yield strength in
+  SolidWorks (cast iron, for example), the tensile strength is used for the factor of safety.
+- **Custom materials (this project):** **New custom material...** adds your own (E, ν, yield,
+  density if you want gravity, and thermal expansion α if you want a temperature change).
+
+The project file keeps the material's values, so a teammate without SolidWorks can still open
+a project that uses a SolidWorks material.
+
+**Comparing with SolidWorks?** Check that both use the same material: library values differ
+(SolidWorks' *6063-T6* has a yield strength of 215 MPa, the built-in *Aluminum 6061-T6* 276 MPa),
+and the factor of safety changes with them.
 
 **Several materials (parts made of bonded pieces).** A STEP file with several solids, or *New
 shape → Two bonded blocks*, has several **bodies**. Bodies that touch are bonded: they share

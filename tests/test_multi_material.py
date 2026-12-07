@@ -311,9 +311,9 @@ def test_material_library_assign_to_bodies(app, project):
     project.new_shape("bonded_blocks")
     dlg = MaterialLibraryDialog(project)
     try:
-        dlg.table.selectRow(2)
+        assert dlg.select("Aluminum 6061-T6")
         dlg._assign_bodies()
-        assert dlg.for_bodies is dlg.materials()[2] and project.material is None
+        assert dlg.for_bodies.name == "Aluminum 6061-T6" and project.material is None
     finally:
         dlg.deleteLater()
 
