@@ -126,3 +126,63 @@ def test_custom_materials_are_listed(app, project):
         assert not dlg.bodies_btn.isEnabled()                                  # no model yet
     finally:
         dlg.deleteLater()
+
+
+# ---------------------------------------------------------------------------- review fixes
+BAD = """<?xml version="1.0" encoding="utf-16"?>
+<mstns:materials xmlns:mstns="http://www.solidworks.com/sldmaterials" version="2008.03">
+  <classification name="Steel">
+    <material name="   " matid="1"><physicalproperties>
+      <EX value="2E+11" /><NUXY value="0.3" /><SIGYLD value="2.5E+8" /></physicalproperties></material>
+    <material name="NaN modulus" matid="2"><physicalproperties>
+      <EX value="nan" /><NUXY value="0.3" /><SIGYLD value="2.5E+8" /></physicalproperties></material>
+    <material name="Good steel" matid="3"><physicalproperties>
+      <EX value="2E+11" /><NUXY value="0.3" /><SIGYLD value="2.5E+8" /></physicalproperties></material>
+  </classification>
+</mstns:materials>
+"""
+
+
+def test_bad_entries_do_not_hide_the_library(tmp_path, monkeypatch):
+    (tmp_path / "bad.sldmat").write_text(BAD, encoding="utf-16")
+    monkeypatch.setenv(sldmat.ENV_VAR, f" {tmp_path} ; {SAMPLE} ")             # spaces around folders
+    entries = {e.name: e for e in sldmat.solidworks_materials()}
+    assert entries["Good steel"].material.E == 200_000.0
+    assert entries["NaN modulus"].material is None and "elastic modulus" in entries["NaN modulus"].problem
+    assert entries["   "].material is None                                      # blank name: greyed
+    assert "Test Alloy A-T6" in entries                                          # the second folder too
+
+
+def test_new_custom_material_keeps_the_search(app, project, monkeypatch):
+    from fea.gui import dialogs
+
+    def fake_exec(self):
+        self.material = Material("Steel of mine", E=2e5, nu=0.3, yield_strength=300)
+        return 1
+
+    monkeypatch.setattr(dialogs.CustomMaterialDialog, "exec", fake_exec)
+    dlg = dialogs.MaterialLibraryDialog(project)
+    try:
+        dlg.search.setText("steel")
+        dlg._new()
+        visible = [it.text(0) for it in dlg._leaves() if not it.isHidden()]
+        assert "Steel of mine" in visible and "Aluminum 6061-T6" not in visible
+        assert dlg.entry().name == "Steel of mine"
+    finally:
+        dlg.deleteLater()
+
+
+def test_unit_spin_quantity_change_and_clamping(app):
+    from fea.gui import units
+    from fea.gui.dialogs import UnitSpin
+
+    units.set_system("US")
+    try:
+        spin = UnitSpin(1000.0, "force")                   # shows 224.809 lbf
+        shown = spin.value()
+        spin.set_quantity("stress")                        # the same number now means psi
+        assert spin.model_value() == pytest.approx(units.from_display(shown, "stress"))
+    finally:
+        units.set_system("SI")
+    high = UnitSpin(5000.0, "length", maximum=100.0)       # clamped: the box shows its maximum
+    assert high.value() == 100.0 and high.model_value() == pytest.approx(100.0)

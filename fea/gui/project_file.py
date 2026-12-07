@@ -250,7 +250,7 @@ def save(project: Project, path: str | os.PathLike, *, include_results: bool = F
         "material_assignments": [{"name": x.name, "dim": x.dim, "tags": list(x.tags),
                                   "material": _material_dict(x.material),
                                   "centers": [list(c) for c in x.centers],
-                                  "boxes": [list(b) for b in x.boxes]}
+                                  "sizes": list(x.sizes)}
                                  for x in project.material_assignments],
     }
     with tempfile.TemporaryDirectory(prefix="megn453-fea-save-") as tmp:
@@ -373,7 +373,7 @@ def load(project: Project, path: str | os.PathLike) -> None:
                 continue
             assignments.append(MaterialAssignment(d["name"], int(d["dim"]), tuple(int(t) for t in d["tags"]), m,
                                                   tuple(tuple(float(v) for v in c) for c in d.get("centers", [])),
-                                                  tuple(tuple(float(v) for v in b) for b in d.get("boxes", []))))
+                                                  tuple(float(v) for v in d.get("sizes", []))))
         project.material_assignments, lost = project._refind_assignments(assignments)
         notes.extend(f"{name}: its bodies were not found" for name in lost)
     finally:

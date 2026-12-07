@@ -24,6 +24,7 @@ Set the environment variable ``FEA_SOLIDWORKS_MATERIALS`` to a list of folders (
 from __future__ import annotations
 
 import glob
+import math
 import os
 import warnings
 import xml.etree.ElementTree as ET
@@ -75,16 +76,16 @@ def _entry(library: str, category: str, el) -> LibraryMaterial:
     E, nu = _value(props, "EX"), _value(props, "NUXY")
     sy, st = _value(props, "SIGYLD"), _value(props, "SIGXT")
     rho, alpha = _value(props, "DENS"), _value(props, "ALPX")
-    tensile = st / 1e6 if st and st > 0 else None
+    tensile = st / 1e6 if st and math.isfinite(st) and st > 0 else None
     problems = []
-    if not E or E <= 0:
+    if E is None or not math.isfinite(E) or E <= 0:
         problems.append("no elastic modulus")
     if nu is None:
         problems.append("no Poisson's ratio")
     elif not -1.0 < nu < 0.5:
         problems.append(f"Poisson's ratio {nu:g} (must be below 0.5)")
     note = ""
-    strength = sy / 1e6 if sy and sy > 0 else None
+    strength = sy / 1e6 if sy and math.isfinite(sy) and sy > 0 else None
     if strength is None and tensile:
         strength = tensile                     # brittle materials: SolidWorks gives no yield
         note = "no yield strength: the tensile strength is used for the factor of safety"
@@ -92,12 +93,15 @@ def _entry(library: str, category: str, el) -> LibraryMaterial:
         problems.append("no yield or tensile strength")
     if problems:
         return LibraryMaterial(library, category, name, None, ", ".join(problems), note, tensile)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        mat = Material(name, E=E / 1e6, nu=nu, yield_strength=strength,
-                       description=f"{library} / {category}" + (f"; {note}" if note else ""),
-                       density=rho if rho and rho > 0 else None,
-                       alpha=alpha if alpha and 0 < alpha < 1e-3 else None)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            mat = Material(name, E=E / 1e6, nu=nu, yield_strength=strength,
+                           description=f"{library} / {category}" + (f"; {note}" if note else ""),
+                           density=rho if rho and math.isfinite(rho) and rho > 0 else None,
+                           alpha=alpha if alpha and 0 < alpha < 1e-3 else None)
+    except (ValueError, TypeError) as exc:       # any other bad value: list it greyed, keep the rest
+        return LibraryMaterial(library, category, name, None, str(exc), note, tensile)
     return LibraryMaterial(library, category, name, mat, "", note, tensile)
 
 
@@ -126,7 +130,8 @@ def _install_folders() -> list[Path]:
         for pattern in ("SOLIDWORKS Corp/SOLIDWORKS/lang/english/sldmaterials",
                         "SOLIDWORKS Corp/SOLIDWORKS*/lang/english/sldmaterials",
                         "SOLIDWORKS Corp/SOLIDWORKS*/lang/*/sldmaterials"):
-            found += sorted(Path(p) for p in glob.glob(str(Path(root) / pattern)))
+            # newest version first (SOLIDWORKS 2026 before 2024)
+            found += sorted((Path(p) for p in glob.glob(str(Path(root) / pattern))), reverse=True)
         if found:
             break
     return found[:1]
@@ -136,7 +141,7 @@ def solidworks_material_files() -> list[tuple[str, Path]]:
     """(library name, file) of the material libraries installed with SolidWorks (not custom
     libraries). The same name twice gets its folder added."""
     env = os.environ.get(ENV_VAR)
-    folders = [Path(p) for p in env.split(";") if p.strip()] if env is not None else _install_folders()
+    folders = [Path(p.strip()) for p in env.split(";") if p.strip()] if env is not None else _install_folders()
     files, seen = [], set()
     for folder in folders:
         if not folder.is_dir():
@@ -163,6 +168,6 @@ def solidworks_materials() -> list[LibraryMaterial]:
     for library, path in solidworks_material_files():
         try:
             out += _read_cached(str(path), path.stat().st_mtime, library)
-        except (OSError, ET.ParseError):
-            continue
+        except (OSError, ET.ParseError, ValueError):
+            continue                               # an unreadable file: the other libraries still show
     return out

@@ -281,9 +281,9 @@ class MeshControl:
 class MaterialAssignment:
     """A material for some bodies (3D: volumes, 2D: faces) instead of the model's main material.
 
-    ``centers`` and ``boxes``: where the bodies are (their centres and bounding boxes
-    ``(xmin, ymin, zmin, xmax, ymax, zmax)``, mm), to find them again when split lines or a reload
-    renumber the entities (split lines never cut a body: they divide faces and edges).
+    ``centers`` and ``sizes``: where the bodies are and how big (centre of mass, mm; volume,
+    2D: area), to find them again when split lines or a reload renumber the entities (split
+    lines never cut a body: they divide faces and edges).
     """
 
     name: str
@@ -291,7 +291,7 @@ class MaterialAssignment:
     tags: tuple[int, ...]
     material: Material
     centers: tuple[tuple[float, float, float], ...] = ()
-    boxes: tuple[tuple[float, ...], ...] = ()
+    sizes: tuple[float, ...] = ()
 
     def describe(self) -> str:
         body = "body" if len(self.tags) == 1 else "bodies"
@@ -558,7 +558,11 @@ class Project:
                 note = _bond_bodies(gmsh)     # touching bodies share their faces: bonded together
             except Exception as exc:          # keep the bodies as they are, unconnected
                 note = f"the solids could not be bonded together ({exc})"
-            gmsh.model.occ.synchronize()
+            try:
+                gmsh.model.occ.synchronize()
+            except Exception as exc:
+                self._reset_model()
+                raise ValueError(f"{display_name}: could not prepare the solids ({exc})") from exc
         self._finish_load(display_name, source)
         self.load_note = note
 
@@ -1078,11 +1082,9 @@ class Project:
         if not isinstance(material, Material):
             raise ValueError("choose a material")
         tags = self._check_entities(self.model_dim, tags, [self.model_dim], "material")
-        info = {e.tag: e for e in self.bodies()}
-        centers = tuple(tuple(float(x) for x in info[t].centroid) for t in tags)
-        boxes = tuple(tuple(float(x) for x in self._gmsh.model.getBoundingBox(self.model_dim, t)) for t in tags)
+        sigs = [self._body_signature(t) for t in tags]
         return MaterialAssignment(name or self._next_name("material", "Material"), self.model_dim, tags,
-                                  material, centers, boxes)
+                                  material, tuple(c for c, _ in sigs), tuple(m for _, m in sigs))
 
     def assign_material(self, tags, material: Material, name: str | None = None) -> MaterialAssignment:
         """Give the bodies ``tags`` (volumes; 2D: faces) their own material."""
@@ -1136,9 +1138,17 @@ class Project:
         return sorted(out)
 
     def body_pieces(self) -> list[list[int]]:
-        """Bodies grouped into connected pieces (bodies that share a face, 2D: an edge)."""
+        """Bodies grouped into connected pieces: bodies that share a face (2D: an edge), or - for
+        a model opened from a .msh file - mesh nodes."""
         bodies = [b.tag for b in self.bodies()]
-        bounds = {t: set(self.body_faces([t])) for t in bodies}
+        if self._mesh_only:
+            def links(t):
+                _, _, nodes = self._gmsh.model.mesh.getElements(self.model_dim, t)
+                return set(int(n) for arr in nodes for n in arr)
+        else:
+            def links(t):
+                return set(self.body_faces([t]))
+        bounds = {t: links(t) for t in bodies}
         pieces: list[list[int]] = []
         left = set(bodies)
         while left:
@@ -1152,38 +1162,44 @@ class Project:
             pieces.append(sorted(piece))
         return sorted(pieces)
 
-    def _find_bodies(self, centers, boxes=()) -> tuple[int, ...]:
-        """Bodies with these centres (and bounding boxes): bodies keep their place and size
-        when a reload or undo renumbers them. Bodies that are no longer there are skipped."""
-        bodies = self.bodies()
-        tol = 1e-5 * self.size
+    def _body_signature(self, tag: int) -> tuple[tuple[float, float, float], float]:
+        """(centre of mass, volume; 2D: area) of a body, to find it again after it is renumbered.
+        Exact for CAD bodies (a split line does not change them); otherwise the centre of its
+        bounding box and its measure."""
+        try:
+            occ = self._gmsh.model.occ
+            c = occ.getCenterOfMass(self.model_dim, int(tag))
+            return tuple(float(x) for x in c), float(occ.getMass(self.model_dim, int(tag)))
+        except Exception:
+            info = {e.tag: e for e in self.bodies()}[int(tag)]
+            return tuple(float(x) for x in info.centroid), float(info.measure or 0.0)
+
+    def _find_bodies(self, centers, sizes=()) -> tuple[int, ...]:
+        """Bodies with these centres of mass (and volumes): bodies keep their place and size when
+        a split line, a reload or undo renumbers them. Bodies that are no longer there are skipped."""
+        sigs = {b.tag: self._body_signature(b.tag) for b in self.bodies()}
+        tol = 1e-4 * self.size
         found = set()
         for i, c in enumerate(centers):
-            box = np.asarray(boxes[i]) if i < len(boxes) else None
-            for b in bodies:
-                if np.linalg.norm(np.subtract(b.centroid, c)) > tol:
-                    continue
-                if box is not None and np.abs(np.asarray(self._gmsh.model.getBoundingBox(self.model_dim, b.tag))
-                                              - box).max() > tol:
-                    continue                    # same centre, other size (e.g. a shaft in a sleeve)
-                found.add(b.tag)
-                break
+            size = sizes[i] if i < len(sizes) else None
+            near = [(abs(m - size) / max(abs(size), 1e-300) if size else 0.0, t) for t, (com, m) in sigs.items()
+                    if np.linalg.norm(np.subtract(com, c)) <= tol]
+            near = [x for x in near if size is None or x[0] <= 1e-4]    # same volume (a shaft is not its sleeve)
+            if near:
+                found.add(min(near)[1])
         return tuple(sorted(found))
 
     def _moved(self, ma: MaterialAssignment, tags) -> MaterialAssignment:
-        """``ma`` on its renumbered (or cut) bodies, with their new centres and boxes."""
-        info = {e.tag: e for e in self.bodies()}
-        return replace(ma, tags=tuple(tags),
-                       centers=tuple(tuple(float(x) for x in info[t].centroid) for t in tags),
-                       boxes=tuple(tuple(float(x) for x in self._gmsh.model.getBoundingBox(self.model_dim, t))
-                                   for t in tags))
+        """``ma`` on its renumbered bodies, with their new centres of mass and sizes."""
+        sigs = [self._body_signature(t) for t in tags]
+        return replace(ma, tags=tuple(tags), centers=tuple(c for c, _ in sigs), sizes=tuple(m for _, m in sigs))
 
     def _refind_assignments(self, items) -> tuple[list, list[str]]:
         """Material assignments with their bodies found again by position; names of lost ones."""
         existing = {b.tag for b in self.bodies()}
         out, lost = [], []
         for ma in items:
-            tags = (self._find_bodies(ma.centers, ma.boxes) if ma.centers
+            tags = (self._find_bodies(ma.centers, ma.sizes) if ma.centers
                     else tuple(t for t in ma.tags if t in existing))
             if tags:
                 out.append(ma if tags == tuple(ma.tags) else self._moved(ma, tags))

@@ -140,7 +140,7 @@ def test_assignment_survives_split_save_and_undo(project, tmp_path):
     project.set_material(SOFT)
     tag = right_body(project)
     ma = project.assign_material([tag], STIFF, name="Right block")
-    assert ma.describe() == f"stiff on body {tag}" and len(ma.boxes) == 1
+    assert ma.describe() == f"stiff on body {tag}" and len(ma.sizes) == 1
     assert project.undo_text() == "Right block" or project.can_undo
     top = faces_at(project, 2, 20.0)
     project.add_split_line("plane", 2, top, (75, 0, 0), (1, 0, 0))
@@ -463,3 +463,30 @@ def test_unit_change_keeps_the_exact_load(app):
     assert spin.model_value() == 50.0 and spin.value() == 50.0
     spin.setValue(60.0)                                     # typed by the user
     assert spin.model_value() == 60.0
+
+
+def test_material_of_a_cylinder_survives_a_split_on_its_curved_face(project):
+    project.new_shape("cylinder")
+    body = project.bodies()[0].tag
+    project.set_material(SOFT)
+    project.assign_material([body], STIFF)
+    curved = max(project.entities(2), key=lambda e: e.measure)
+    project.add_split_line("circle", 2, [curved.tag], curved.centroid, radius=3.0)
+    assert [m.material for m in project.material_assignments] == [STIFF]
+    assert project.used_materials() == [STIFF]
+
+
+def test_bodies_of_a_mesh_file_are_connected_through_their_nodes(project, tmp_path):
+    """A .msh with only the elements of two volumes that share nodes: one piece, no warning."""
+    project.new_shape("bonded_blocks")
+    project.generate_mesh(MeshSettings(size=20, order=1))
+    gmsh = project._gmsh
+    gmsh.model.removePhysicalGroups()
+    for b in project.bodies():
+        gmsh.model.addPhysicalGroup(3, [b.tag])            # save only the volume elements
+    path = tmp_path / "two.msh"
+    gmsh.option.setNumber("Mesh.SaveAll", 0)
+    gmsh.write(str(path))
+    project.open(path)
+    assert len(project.bodies()) == 2 and len(project.body_pieces()) == 1
+    assert not any("separate pieces" in m for _, m in project.issues())

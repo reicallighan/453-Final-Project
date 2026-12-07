@@ -62,6 +62,7 @@ class UnitSpin(QtWidgets.QDoubleSpinBox):
         """Change what the number is (the typed number stays, the unit label follows)."""
         if quantity != self.quantity:
             self.unit = None
+            self._exact = None           # the number shown now means something else
         self.quantity = quantity
         self._update_suffix()
 
@@ -96,8 +97,11 @@ class UnitSpin(QtWidgets.QDoubleSpinBox):
         return float(units.from_unit(self.value(), self.quantity, self.unit))
 
     def set_model_value(self, value: float) -> None:
-        self.setValue(float(units.to_unit(value, self.quantity, self.unit)))
-        self._exact, self._shown = float(value), self.value()
+        shown = float(units.to_unit(value, self.quantity, self.unit))
+        self.setValue(shown)
+        # keep the exact value unless the box had to clamp it to its range (rounding is fine)
+        inside = self.minimum() <= shown <= self.maximum()
+        self._exact, self._shown = (float(value) if inside else None), self.value()
 
 
 # ---------------------------------------------------------------------------
@@ -1232,6 +1236,7 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
         if dlg.exec() and dlg.material is not None:
             self.project.custom_materials.append(dlg.material)
             self._fill()
+            self._filter(self.search.text())
             self.select(dlg.material.name, self.CUSTOM)
 
     def _selected_material(self) -> Material | None:
