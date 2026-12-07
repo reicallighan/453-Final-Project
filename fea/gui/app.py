@@ -31,7 +31,7 @@ def _fatal_message(text: str) -> None:
     try:
         from PySide6 import QtWidgets
 
-        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])  # noqa: F841 (keep it alive)
         QtWidgets.QMessageBox.critical(None, "MEGN453 FEA", text)
         return
     except Exception:

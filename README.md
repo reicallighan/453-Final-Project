@@ -4,14 +4,16 @@
 
 A finite-element (FEA) solver written in Python for the MEGN453 final project.
 
-**Stage 1 (this code): access to [Gmsh](https://gmsh.info) and import of meshes.**
-You build the geometry and mesh in Gmsh (GUI, `.geo` script, STEP file or the Gmsh
-Python API), and `fea.mesh` turns it into plain NumPy arrays that the solver can use:
-node coordinates, element connectivity per element type, and named node / element
-sets ("physical groups") for boundary conditions and loads.
+It is a linear-elastic static solver for 2D (plane stress / plane strain) and 3D parts,
+with a desktop app to set up, mesh, solve and look at a model. Geometry and meshes come from
+[Gmsh](https://gmsh.info) (STEP, IGES, BREP, STL, `.geo` and `.msh` files, or SolidWorks parts
+on Windows). `fea.mesh` turns a Gmsh mesh into plain NumPy arrays: node coordinates,
+element connectivity per element type, and named node / element sets ("physical groups")
+for fixtures and loads. The solver, the convergence study and the verification benchmarks
+work on those arrays.
 
 ```
-geometry (.geo / .step / GUI / Python)  ->  Gmsh mesh  ->  fea.mesh.Mesh  ->  (solver: next stages)
+geometry (CAD / .geo / .msh)  ->  Gmsh mesh  ->  fea.mesh.Mesh  ->  LoadCase  ->  solve_static  ->  results
 ```
 
 Contents: [Setup](#setup-windows) · [**FEA app (GUI)**](#the-fea-app-gui) · [Accessing Gmsh](#accessing-gmsh) ·
@@ -19,7 +21,7 @@ Contents: [Setup](#setup-windows) · [**FEA app (GUI)**](#the-fea-app-gui) · [A
 [Data model](#data-model) · [Node ordering](#node-ordering) · [CLI](#command-line-reference) ·
 [Materials](#materials) · [Loads & BCs](#boundary-conditions-and-loads) · [Solver](#solver) ·
 [Examples](#examples) · [Tests](#running-the-tests) · [Gotchas](#gmsh-gotchas-read-this) ·
-[Next steps](#next-steps)
+[Status](#status)
 
 Full reference: [docs/mesh_import.md](docs/mesh_import.md).
 
@@ -48,7 +50,7 @@ python -m fea version
 ```
 
 ```
-fea     0.1.0
+fea     0.2.0
 gmsh    4.15.2
 numpy   2.5.5
 python  3.15.2  (...\.venv\Scripts\python.exe)
@@ -411,7 +413,7 @@ F = lc.load_vector()                             # global force vector
 # lc.distributed_load("tip", total_force=(0, -400))              # N, spread uniformly
 # lc.distributed_load("right", pressure=lambda x: 0.01 * x[:, 1])  # varying with position
 
-# once the stiffness matrix K exists (next stage):
+# solve_static does the rest; by hand, with a stiffness matrix K:
 # K_ff, F_f = lc.reduce(K)
 # u = lc.expand(scipy.sparse.linalg.spsolve(K_ff, F_f))
 # R = lc.reactions(K, u)                         # support reactions (n_nodes, ndim)
@@ -562,18 +564,24 @@ Short version - details and fixes in [docs/mesh_import.md](docs/mesh_import.md#g
    so use `Curve In BoundingBox{x-eps, ...}` / `getEntitiesInBoundingBox` with an `eps`,
    never exact equality.
 
-## Next steps
+## Status
 
-Stage 1 delivers the mesh. Next stages of the project:
+All stages of the project are done:
 
-1. **Materials and sections** - the material library is done (`fea.materials`); still to do:
-   assign a material per physical group, plus plane stress/strain and thickness.
-2. **Element routines** - shape functions in Gmsh node order (from `local_coords`),
-   Gauss quadrature, element stiffness `k_e` for tri3/tri6/quad4/tet4/tet10.
-3. **Assembly** - vectorized global stiffness in `scipy.sparse` (COO -> CSR) from the
-   connectivity arrays.
-4. **Boundary conditions and loads** - done (`fea.boundary_conditions.LoadCase`); body
-   forces (gravity) are not implemented yet.
-5. **Solver** - done (`fea.solver.solve_static`, see [Solver](#solver)).
-6. **Post-processing** - stresses/strains, and writing results back into Gmsh views
-   (`gmsh.view.addModelData`) to look at them in the Gmsh GUI.
+1. **Mesh import** from Gmsh (`fea.mesh`), including CAD, STL and `.msh` files.
+2. **Materials** (`fea.materials`): a library of steels, aluminium, titanium, copper and brass,
+   plus custom materials, with thermal expansion.
+3. **Fixtures and loads** (`fea.boundary_conditions.LoadCase`): fixed, rollers, pins,
+   enforced displacements, forces, pressures, moments, bearing loads, gravity and a
+   temperature change.
+4. **Element routines and solver** (`fea.elements`, `fea.constitutive`, `fea.solver`):
+   2D and 3D elements (the app uses linear or quadratic ones), plane stress / plane strain.
+5. **Post-processing**: stresses, strains, von Mises, principal stresses, factor of safety,
+   reactions, probes, sections, pictures and PDF / HTML reports.
+6. **Convergence study** with a Zienkiewicz–Zhu error estimate (`fea.adaptivity`).
+7. **Verification** against hand calculations (`python -m fea verify`,
+   [docs/VERIFICATION.md](docs/VERIFICATION.md)).
+
+What it does not do (see [INSTRUCTIONS.md § Limits](INSTRUCTIONS.md#7-limits)): large
+deflections, nonlinear materials, contact, dynamics, more than one material per model, or a
+temperature that varies through the part.

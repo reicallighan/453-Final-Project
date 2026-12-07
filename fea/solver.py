@@ -25,7 +25,6 @@ Units: mm, N, MPa. Density in kg/m^3, gravity in m/s^2 (converted to N/mm^3).
 
 from __future__ import annotations
 
-import math
 import warnings
 from dataclasses import dataclass, field
 

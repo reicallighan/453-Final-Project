@@ -15,7 +15,13 @@ import fea.mesh
 
 
 def test_version():
-    assert fea.__version__ == "0.1.0"
+    """The package version matches pyproject.toml."""
+    import re
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    version = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE).group(1)
+    assert fea.__version__ == version
 
 
 MESH_API = ["gmsh_session", "GmshError", "gmsh_version", "ElementType", "get_element_type",
