@@ -999,16 +999,21 @@ def test_yield_strength_on_the_legend(window, app):
 
 
 # ---------------------------------------------------------------------------- several materials
-def _two_materials(window, force=100e3):
-    """Bonded blocks: soft (yield 100) then stiff (yield 250), pulled with 125 MPa."""
+def _two_materials(window, force=100e3, bend=False):
+    """Bonded blocks: soft (yield 100) then stiff (yield 250), pulled with 125 MPa, or (bend)
+    a cantilever fixed at x = 0 with a downward end load."""
     from fea.materials import Material
 
     p = window.project
     p.new_shape("bonded_blocks", length1=50, length2=50, width=40, height=20)
     window._after_model_loaded()
-    for axis in range(3):
-        p.add_fixture(2, [e.tag for e in p.entities(2) if abs(e.centroid[axis]) < 1e-6], kind="roller")
-    p.add_load("force", 2, [e.tag for e in p.entities(2) if abs(e.centroid[0] - 100) < 1e-6], force, (1, 0, 0))
+    if bend:
+        p.add_fixture(2, [e.tag for e in p.entities(2) if abs(e.centroid[0]) < 1e-6])
+    else:
+        for axis in range(3):
+            p.add_fixture(2, [e.tag for e in p.entities(2) if abs(e.centroid[axis]) < 1e-6], kind="roller")
+    p.add_load("force", 2, [e.tag for e in p.entities(2) if abs(e.centroid[0] - 100) < 1e-6], force,
+               (0, 0, -1) if bend else (1, 0, 0))
     soft = Material("Soft alloy", E=70e3, nu=0.0, yield_strength=100)
     stiff = Material("Stiff alloy", E=210e3, nu=0.0, yield_strength=250)
     p.set_material(soft)
@@ -1025,7 +1030,7 @@ def test_material_of_bodies_dialog_and_sidebar(window, app, monkeypatch):
     dlg = window._open_dialog
     assert isinstance(dlg, mw.MaterialAssignmentDialog) and dlg.material.currentData() is stiff
     end = [e.tag for e in p.entities(2) if abs(e.centroid[0] - 100) < 1e-6]
-    window.viewer.set_selection(2, end)                    # a click on the end face picks its block
+    window.viewer.set_selection(2, end, emit=True)         # a click on the end face picks its block
     app.processEvents()
     assert dlg.picker.checked() == (3, [right])
     assert window.viewer.mode == 2                          # the view still picks faces
@@ -1050,9 +1055,10 @@ def test_material_of_bodies_dialog_and_sidebar(window, app, monkeypatch):
 
 
 def test_two_yield_lines_and_factor_of_safety_line(window, app):
-    p, soft, stiff = _two_materials(window)
+    # bending: about 116 MPa at the root of the soft block, 56 MPa in the stiff one
+    p, soft, stiff = _two_materials(window, force=3000, bend=True)
     p.assign_material([max(p.bodies(), key=lambda b: b.centroid[0]).tag], stiff)
-    p.generate_mesh(MeshSettings(size=10.0, order=1))
+    p.generate_mesh(MeshSettings(size=10.0, order=2))
     p.solve()
     window._show_new_result(p.result)
     window.field_combo.setCurrentText("von Mises stress")
@@ -1063,6 +1069,8 @@ def test_two_yield_lines_and_factor_of_safety_line(window, app):
     assert [value for value, _ in marker["lines"]] == [100, 250]
     assert marker["exceeded"] and "Soft alloy" in marker["text"]
     assert marker["shown"] == [100]                         # 250 is above the stress range
+    vm_max = float(p.result.von_mises.max())
+    assert 100 < vm_max < 250
     assert [round(x[0]) for x in v.limit_line_points()] == [100]
 
     window.field_combo.setCurrentText("Factor of safety")
@@ -1070,7 +1078,7 @@ def test_two_yield_lines_and_factor_of_safety_line(window, app):
         app.processEvents()
     marker = v.yield_marker
     assert marker["lines"] == [(1.0, "FoS 1 (yield)")] and marker["exceeded"]
-    assert marker["min"] == pytest.approx(0.8) and "< 1" in marker["text"]
+    assert marker["min"] == pytest.approx(100 / vm_max, rel=1e-6) and "< 1" in marker["text"]
     assert [x[0] for x in v.limit_line_points()] == [1.0]
 
 
