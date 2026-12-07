@@ -55,18 +55,24 @@ def strain_energy(result: StaticResult) -> float:
 
 def zz_error(result: StaticResult) -> ErrorEstimate:
     """Zienkiewicz-Zhu error estimate of a static result (see module docs)."""
-    S = cl.compliance_3d(result.material.E, result.material.nu)
+    S_all = np.array([cl.compliance_3d(m.E, m.nu) for m in result.materials])   # one per material
     errors, norm2 = [], 0.0
     for er in result.elements:
         et = er.block.etype
         pts, _ = _rule(et)
         N, _ = shape_functions(et, pts)
-        recovered = np.einsum("qa,eac->eqc", N, result.nodal_stress[er.block.connectivity])
+        conn = er.block.connectivity
+        if result.material_stress is None:
+            nodal = result.nodal_stress[conn]
+        else:                             # recover within each element's own material (no smearing at bonds)
+            nodal = result.material_stress[er.material_indices()[:, None], conn]
+        recovered = np.einsum("qa,eac->eqc", N, nodal)
         diff = recovered - er.stress
         if result.plane == "strain":      # sig_zz is not an independent unknown in plane strain
             diff[..., 2] = 0.0
-        e2 = np.einsum("eqi,ij,eqj,eq->e", diff, S, diff, er.dV)
-        norm2 += float(np.einsum("eqi,ij,eqj,eq->", er.stress, S, er.stress, er.dV))
+        S = S_all[er.material_indices()]                  # (e, 6, 6)
+        e2 = np.einsum("eqi,eij,eqj,eq->e", diff, S, diff, er.dV)
+        norm2 += float(np.einsum("eqi,eij,eqj,eq->", er.stress, S, er.stress, er.dV))
         errors.append(np.maximum(e2, 0.0))
     total = float(sum(e.sum() for e in errors))
     rel = float(np.sqrt(total / (total + norm2))) if total + norm2 > 0 else 0.0

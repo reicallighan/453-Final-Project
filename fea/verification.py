@@ -12,6 +12,7 @@ Restrained bar heated by dT           sigma = -E alpha dT
 Enforced displacement                 F = E A delta / L
 Self-weight                           sum of reactions = rho g V
 Bearing load on a hole                sum of reactions = F
+Two materials in series               delta = F L1 / (E1 A) + F L2 / (E2 A)
 ====================================  ===================================================
 
 Run ``python -m fea verify`` (or Help > Verification in the app). Exact cases (constant stress
@@ -232,8 +233,33 @@ def bearing(p) -> list[Check]:
                   1e-6, "ΣR = −F")]
 
 
+def two_materials(p) -> list[Check]:
+    """Two bonded blocks of different stiffness pulled end to end (springs in series). With
+    nu = 0 neither piece contracts sideways, so the bond adds no stress and the 1D answer is exact."""
+    from .materials import Material
+
+    L1, L2, b, h, F = 50.0, 50.0, 40.0, 20.0, 8000.0
+    soft = Material("E = 70 GPa, nu = 0", E=70e3, nu=0.0, yield_strength=100)
+    stiff = Material("E = 200 GPa, nu = 0", E=200e3, nu=0.0, yield_strength=250)
+    p.new_shape("bonded_blocks", length1=L1, length2=L2, width=b, height=h)
+    for axis in range(3):
+        p.add_fixture(2, _at(p, axis, 0.0), kind="roller")
+    p.add_load("force", 2, _at(p, 0, L1 + L2), F, (1, 0, 0))
+    p.set_material(soft)
+    p.assign_material([max(p.bodies(), key=lambda e: e.centroid[0]).tag], stiff)
+    p.generate_mesh(_settings(10.0, 1))
+    r = p.solve()
+    A, x = b * h, r.mesh.nodes[:, 0]
+    d1 = F * L1 / (soft.E * A)
+    ref = "δ = FL₁/(E₁A) + FL₂/(E₂A)"
+    return [Check("Two materials in series", "displacement at the bond", "mm", d1,
+                  float(r.displacement[np.abs(x - L1) < 1e-9, 0].mean()), 1e-6, ref),
+            Check("Two materials in series", "end displacement", "mm", d1 + F * L2 / (stiff.E * A),
+                  float(r.displacement[np.abs(x - L1 - L2) < 1e-9, 0].mean()), 1e-6, ref)]
+
+
 CASES = [axial_bar, cantilever, plate_with_hole, thick_cylinder, thermal_bar, enforced_displacement,
-         self_weight, bearing]
+         self_weight, bearing, two_materials]
 
 
 def run_all(progress=None) -> list[Check]:

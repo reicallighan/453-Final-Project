@@ -76,7 +76,8 @@ box shows what is still missing (yellow ⚠) before you can solve.
     faces or edges) works too: the app finds its outside and splits it into faces at sharp
     edges, so you can still pick faces for fixtures and loads.
 - **New shape...** makes a rectangle or plate with hole (2D), or a box or cylinder (3D), with
-  your dimensions. It's good for quick checks against hand calculations.
+  your dimensions. It's good for quick checks against hand calculations. *Two bonded strips*
+  (2D) and *Two bonded blocks* (3D) are parts made of two pieces, for trying two materials.
 
 ### 3.2 Select where things go
 
@@ -142,13 +143,20 @@ Fixtures are drawn in the view: blue cones (fixed), balls (roller), a pin throug
 
 Click **Add load** and pick one of these:
 
-| Type | Unit | Notes |
+| Type | Default unit | Notes |
 |---|---|---|
 | **Force** | N | Pick a direction (±X/±Y/±Z or a custom vector). **Total** shares the force over everything selected; **Per item** gives *each* selected face, edge or point the full force, the same as SolidWorks' "Per item". |
 | **Pressure** | MPa | Acts perpendicular to the surface. Positive pushes **into** the part. |
 | **Traction** | MPa | Force per area in a direction you choose. |
 | **Moment** | N·mm | Twists the selected faces (2D: edges) or points about an axis you choose (right-hand rule: thumb along the axis, fingers show the turn). In 2D it is about Z: **+Z** is counter-clockwise, **−Z** clockwise. The app spreads it over the selection as forces that add up to the moment and no net force. |
 | **Bearing load** | N | A pin or bolt pushing on a **round hole**: select the inside face(s) of the hole (2D: its edge) and the direction of the force (across the hole). Like SolidWorks' bearing load, the force is spread over the half of the hole facing the load as a cosine-shaped pressure: largest in line with the force, zero at the sides and on the back half. |
+
+**Units of a load.** The list next to **Magnitude** sets the unit you type the load in:
+N, kN, lbf or kip for forces and bearing loads; MPa, kPa, Pa, GPa, bar, psi or ksi for
+pressures and tractions; N·mm, N·m, kN·m, lbf·in, lbf·ft or kip·ft for moments. Changing the
+unit converts the number, so the load stays the same (2500 N becomes 2.5 kN); then type the
+value you want. The sidebar, reports and the project file show the load in the unit you chose,
+even after switching between SI and US units. It starts in the unit of the SI / US setting.
 
 **A force at any point of the part:** in the load dialog set **Apply to → A point anywhere
 on the part**, press **Pick on model** and click the spot in the 3D view (or type x, y, z in
@@ -163,9 +171,43 @@ Red arrows show loads; a moment shows as arrows circling its axis.
 
 ![Material library](docs/images/3_material_library.png)
 
-Open **Material library**, pick a row and click **Assign to model**. You can switch units
-(MPa, GPa, psi, ksi). **New custom material...** adds your own (E, ν, yield, density
-if you want gravity, and thermal expansion α if you want a temperature change).
+Open **Material library**. It works like SolidWorks' material dialog: libraries and their
+categories (Steel, Iron, Aluminium Alloys, ...) on the left, with a **Search** box, and the
+selected material's properties on the right. Pick a material and click **Apply** (or
+double-click it). You can switch the stress units (MPa, GPa, psi, ksi).
+
+- **Built-in materials:** common steels, aluminium, copper and titanium alloys with typical
+  handbook values. They are there on every PC.
+- **SOLIDWORKS Materials, SOLIDWORKS DIN Materials, ...:** on a PC with SolidWorks installed, the
+  app reads SolidWorks' own material libraries, so you can pick exactly the material your
+  SolidWorks study uses (for example *6063-T6* or *6061-T6 (SS)*) with the same values.
+  SolidWorks' custom material libraries are not read. Greyed materials cannot be used (the
+  tooltip says why, e.g. no elastic modulus). For a material that has no yield strength in
+  SolidWorks (cast iron, for example), the tensile strength is used for the factor of safety.
+- **Custom materials (this project):** **New custom material...** adds your own (E, ν, yield,
+  density if you want gravity, and thermal expansion α if you want a temperature change).
+
+The project file keeps the material's values, so a teammate without SolidWorks can still open
+a project that uses a SolidWorks material.
+
+**Comparing with SolidWorks?** Check that both use the same material: library values differ
+(SolidWorks' *6063-T6* has a yield strength of 215 MPa, the built-in *Aluminum 6061-T6* 276 MPa),
+and the factor of safety changes with them.
+
+**Several materials (parts made of bonded pieces).** A STEP file with several solids, or *New
+shape → Two bonded blocks*, has several **bodies**. Bodies that touch are bonded: they share
+the nodes on the faces between them, as if glued. To give some bodies another material, use
+*Model → Material of bodies...* (Ctrl+Shift+M), or pick a row in the material library and
+click **Assign to bodies...**. Choose the material, then click a face of each body in the
+3D view (Ctrl+click for several), or tick the bodies in the list. Bodies you leave out keep
+the model's main material. The assignments are listed under **Material** in the sidebar
+(double-click to edit, Delete to remove) and are saved in the project. Gravity and ΔT need the
+density and α of every material used. Each body is checked against **its own** yield strength.
+Stress jumps where two materials meet, so it is not averaged across the bond: the colour plot
+shows the higher of the two sides there, and the factor of safety is the lower of the two
+(each side's own stress against its own yield strength). If you open a STEP file whose solids
+overlap, each overlap becomes a body of its own (the Checks panel says so), and solids that
+touch nothing else are separate pieces that need their own fixtures.
 
 **2D models only:** double-click *Thickness ...* in the sidebar to set the plate thickness and
 plane stress or plane strain.
@@ -215,6 +257,16 @@ convergence study **Stop**s after the mesh it is working on and keeps the finest
     for factor of safety, red means low safety. *Single hue* is a light-to-dark scale (two
     colours meeting at grey for results with + and − values, such as stress X). It stays
     readable for colour-blind readers and in black-and-white prints.
+  - **Yield strength on the legend:** for von Mises and Tresca stress, a black line across
+    the colour bar, labelled *Yield*, marks the material's yield strength. It only appears
+    when the stress goes past yield somewhere, and a red note below the bar then gives the
+    largest stress (*Max 282 MPa exceeds the yield strength 250 MPa*). Below yield, the note
+    gives the factor of safety instead. With several materials there is a line per yield
+    strength (*Yield 100*, *Yield 250*), and the note compares each material's own peak stress with
+    its own yield.
+  - **Factor of safety = 1 on the legend:** when showing the factor of safety, a line marks
+    1 on the colour bar if some of the part is below it (yielding), and the note gives the
+    lowest value.
   - **Min / max labels** marks where the shown result is largest and smallest on the part.
     The box at the top left gives both values and their x, y, z positions (undeformed, in mm).
   - **Deformed shape** draws the part bent, magnified by the "x" factor (exaggerated so you can
@@ -229,8 +281,19 @@ convergence study **Stop**s after the mesh it is working on and keeps the finest
     **Clear** removes them. Probes stay when you change **Show**.
   - **Save: Picture...** saves the view as PNG / JPG; **Report...** saves a report (PDF or
     web page) with the model, material, supports, loads, mesh, a picture of the view, peak
-    results with their locations, reactions per support and the equilibrium checks. Both
-    are also in the **File** menu.
+    results with their locations, reactions per support and the equilibrium checks.
+    **Data...** saves every result at every node: a **CSV** table (node, x, y, z,
+    displacements, stresses, strains, factor of safety) for Excel, MATLAB or Python, or a
+    **ParaView `.vtu`** file (the mesh with every result, plus the material and body of each
+    element). Values are in the units shown (SI or US). All three are also in the **File**
+    menu (*Export results...*, Ctrl+E).
+  - **Math...** (also *Help → Show the math...*) writes out the solve with this model's own
+    numbers: the material matrix D, one element's nodes, Gauss points, B matrix and stiffness
+    kₑ = Σ BᵀDB det J w, the assembled K and load vector F, the supports and the reduced
+    system K u = F, the displacements, that element's strains and stresses, and the reactions
+    with the equilibrium check. Pick any element at the top. Whole matrices are printed up to
+    40 rows, so mesh a 2D rectangle coarsely with linear elements to see every number of K.
+    **Save HTML...** keeps the page for a report.
   ![Section view with two probes](docs/images/9_section_probe.png)
 - **Sidebar → Results** lists max displacement, max von Mises, min factor of safety,
   reactions and the equilibrium check.
@@ -246,7 +309,10 @@ convergence study **Stop**s after the mesh it is working on and keeps the finest
 The graph cuts the part into slices along X, Y or Z and plots one value per slice. It opens on
 the largest displacement component along the part's longest direction, which for a beam is
 its deflection curve. Change **Show** for any other result, and **Per slice** for the
-largest magnitude, average, maximum or minimum in each slice. **Export CSV...** saves the
+largest magnitude, average, maximum or minimum in each slice. For von Mises and Tresca
+stress, a dashed red line shows the yield strength, and the legend says whether it is exceeded
+(one line per material, in its own colour and dash, if the part has several).
+(When the yield strength is far above the curve, only the legend shows it.) **Export CSV...** saves the
 numbers for Excel or a report; the toolbar zooms and saves the picture.
 
 ### 3.10 Mesh convergence (recommended before trusting a result)
@@ -286,14 +352,15 @@ closing or opening another model.
   fixtures. Displacements should then agree to within about 1 %. On our test beam they matched
   to 4 digits: 5.735 mm in both. Peak stresses at the fixed end will not match, for the reason
   above.
-- **Factor of safety** = yield strength ÷ von Mises stress. Below 1 means yielding; the
-  sidebar marks it.
+- **Factor of safety** = yield strength ÷ von Mises stress (each body's own yield strength).
+  Below 1 means yielding; the sidebar marks it, and the colour bar marks 1.
 
 ## 5. Units
 
 **View → Units** switches between SI and US customary units. Every dialog, the sidebar, the
 results, probes, graphs and reports then use the chosen units, and the project file
 remembers them. (The model is always solved in SI; only what you see and type changes.)
+Loads can also be typed in other units (kN, kip, ksi, N·m, ...); see §3.5.
 
 | Quantity | SI (default) | US customary |
 |---|---|---|
@@ -335,7 +402,8 @@ your unit choice for the next start.
 ## 7. Limits
 
 - **Linear static only:** small deflections, linear-elastic material, no contact, no dynamics.
-- **One material per model.**
+- **Bodies are bonded:** a part of several bodies is glued where they touch (no sliding, gaps
+  or contact). Every material is isotropic and linear elastic.
 - **Temperature:** one uniform temperature change for the whole part (no heat flow, no
   temperature that varies through the part).
 - **Project files keep the set-up;** the mesh and results only when *Save mesh and results* is

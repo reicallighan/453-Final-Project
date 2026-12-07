@@ -1,5 +1,5 @@
 """Dialogs: fixtures, loads, split lines, mesh controls, material library, mesh settings, new shape,
-2D settings, solve options, convergence and result graphs.
+2D settings, solve options, convergence, result graphs, materials of bodies and "show the math".
 
 Numbers are typed and shown in the display units (:mod:`fea.gui.units`); the dialogs hand mm,
 N and MPa to the project.
@@ -7,6 +7,7 @@ N and MPa to the project.
 
 from __future__ import annotations
 
+import math
 import warnings
 
 import numpy as np
@@ -15,7 +16,8 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..materials import MATERIAL_LIBRARY, STRESS_UNITS, Material
 from . import units
-from .project import DIM_NAMES, SHAPES, Fixture, Load, MeshControl, MeshSettings, Project, SplitLine
+from .project import (DIM_NAMES, SHAPES, Fixture, Load, MaterialAssignment, MeshControl, MeshSettings,
+                      Project, SplitLine)
 
 _HELP_STYLE = "color: #5a5f66;"
 
@@ -40,29 +42,66 @@ def _spin(value: float, *, minimum: float = -1e12, maximum: float = 1e12, decima
 
 
 class UnitSpin(QtWidgets.QDoubleSpinBox):
-    """Spin box that shows a model value (mm, N, MPa, ...) in the current display units."""
+    """Spin box that shows a model value (mm, N, MPa, ...) in the current display units, or in
+    a unit chosen with :meth:`set_unit` (kN, ksi, ...; see :data:`units.LOAD_UNITS`)."""
 
     def __init__(self, value: float, quantity: str, *, minimum: float = -1e12, maximum: float = 1e12,
                  decimals: int = 4) -> None:
         super().__init__()
         self.setRange(minimum, maximum)
         self.setDecimals(decimals)
+        self._decimals = decimals
         self.setKeyboardTracking(False)
         self.setMinimumWidth(130)
+        self.quantity = None
+        self.unit: str | None = None          # None: the SI / US system's unit
         self.set_quantity(quantity)
         self.set_model_value(value)
 
     def set_quantity(self, quantity: str) -> None:
         """Change what the number is (the typed number stays, the unit label follows)."""
+        if quantity != self.quantity:
+            self.unit = None
+            self._exact = None           # the number shown now means something else
         self.quantity = quantity
-        u = units.unit(quantity)
+        self._update_suffix()
+
+    def set_unit(self, name: str | None) -> None:
+        """Show the value in another unit; the value itself (in model units) stays the same."""
+        value = self.model_value()
+        self.unit = None if not name or name == units.unit(self.quantity) else name
+        self._update_suffix()
+        # enough decimals to keep 6 significant digits (50 N must not become 0.0001 kip), but no
+        # more than the number needs (8 kN, not 8.000000 kN)
+        shown = abs(float(units.to_unit(value, self.quantity, self.unit)))
+        need = 0
+        if shown > 0:
+            places = int(min(10, max(0, 5 - math.floor(math.log10(shown)))))
+            text = f"{shown:.{places}f}".rstrip("0")
+            need = len(text.split(".")[1]) if "." in text else 0
+        self.setDecimals(int(min(10, max(self._decimals, need))))
+        self.set_model_value(value)
+
+    def shown_unit(self) -> str:
+        return self.unit or units.unit(self.quantity)
+
+    def _update_suffix(self) -> None:
+        u = self.shown_unit()
         self.setSuffix(f" {u}" if u else "")
 
     def model_value(self) -> float:
-        return float(units.from_display(self.value(), self.quantity))
+        # the exact value given, unless the number was changed since: the box only shows a
+        # rounded number (50 N shown as 0.0112404 kip must still be 50 N, also after switching back)
+        if getattr(self, "_exact", None) is not None and self.value() == self._shown:
+            return self._exact
+        return float(units.from_unit(self.value(), self.quantity, self.unit))
 
     def set_model_value(self, value: float) -> None:
-        self.setValue(float(units.to_display(value, self.quantity)))
+        shown = float(units.to_unit(value, self.quantity, self.unit))
+        self.setValue(shown)
+        # keep the exact value unless the box had to clamp it to its range (rounding is fine)
+        inside = self.minimum() <= shown <= self.maximum()
+        self._exact, self._shown = (float(value) if inside else None), self.value()
 
 
 # ---------------------------------------------------------------------------
@@ -201,7 +240,8 @@ class _ItemDialog(QtWidgets.QDialog):
         layout.addWidget(self.help_label)
         layout.addWidget(self.error)
         layout.addWidget(self.buttons)
-        picker.changed.connect(lambda: self.previewChanged.emit(picker.checked()))
+        # (a picker may show something else than its list in the view: BodyPicker.preview)
+        picker.changed.connect(lambda: self.previewChanged.emit(getattr(picker, "preview", picker.checked)()))
         self.resize(420, 560)
 
     def event(self, e: QtCore.QEvent) -> bool:
@@ -376,6 +416,16 @@ class LoadDialog(_ItemDialog):
             self.kind.addItem(label, key)
         self.magnitude = UnitSpin(load.magnitude if load else units.from_display(1000.0, "force"),
                                   load.quantity if load else "force")
+        self.magnitude_unit = QtWidgets.QComboBox()
+        self.magnitude_unit.setToolTip("Unit to type the magnitude in. Changing it converts the number, "
+                                       "so the load stays the same.")
+        self.magnitude_unit.currentTextChanged.connect(self._unit_changed)
+        magnitude_row = QtWidgets.QHBoxLayout()
+        magnitude_row.setContentsMargins(0, 0, 0, 0)
+        magnitude_row.addWidget(self.magnitude, 1)
+        magnitude_row.addWidget(self.magnitude_unit)
+        self.magnitude_widget = QtWidgets.QWidget()
+        self.magnitude_widget.setLayout(magnitude_row)
         self.direction = QtWidgets.QComboBox()
         for label, vec in self.DIRECTIONS:
             if project.ndim == 2 and vec is not None and vec[2] != 0:
@@ -415,7 +465,7 @@ class LoadDialog(_ItemDialog):
         self.loc_widget.setLayout(loc_row)
         self.form.addRow("Name", self.name)
         self.form.addRow("Type", self.kind)
-        self.form.addRow("Magnitude", self.magnitude)
+        self.form.addRow("Magnitude", self.magnitude_widget)
         self.form.addRow("Force is", self.distribution)
         self.form.addRow("Direction", self.direction)
         self.form.addRow("", self.custom_widget)
@@ -437,6 +487,8 @@ class LoadDialog(_ItemDialog):
         else:
             self.direction.setCurrentIndex(self.direction.findText("-Y" if project.ndim == 2 else "-Z"))
         self._kind_changed()
+        if load and load.display_unit:
+            self.set_magnitude_unit(load.display_unit)
         self._direction_changed()
         self._where_changed()
         if load and load.location is None:
@@ -485,9 +537,10 @@ class LoadDialog(_ItemDialog):
         self.direction.blockSignals(False)
         self._update_custom_row()
         self.magnitude.set_quantity({"force": "force", "bearing": "force", "moment": "moment"}.get(kind, "stress"))
+        self._fill_units()
         boundary = DIM_NAMES[self.project.model_dim - 1].lower() + "s"
         texts = {
-            "force": f"Force in {units.unit('force')}. 'Total': spread uniformly over the selected {boundary} "
+            "force": f"Force. 'Total': spread uniformly over the selected {boundary} "
                      "or split equally between points. 'Per item': every selected item gets the full force.",
             "pressure": f"Pressure on {boundary}, acting normal to the surface. Positive pushes into "
                         "the part, negative pulls (suction).",
@@ -542,6 +595,27 @@ class LoadDialog(_ItemDialog):
     def _direction_changed(self) -> None:
         self._update_custom_row()
 
+    def _fill_units(self) -> None:
+        """The units of the current kind of load, with the magnitude's unit selected."""
+        self.magnitude_unit.blockSignals(True)
+        self.magnitude_unit.clear()
+        self.magnitude_unit.addItems(units.unit_choices(self.magnitude.quantity))
+        self.magnitude_unit.setCurrentText(self.magnitude.shown_unit())
+        self.magnitude_unit.blockSignals(False)
+
+    def _unit_changed(self, name: str) -> None:
+        if name:
+            self.magnitude.set_unit(name)
+
+    def set_magnitude_unit(self, name: str) -> None:
+        """Show the magnitude in ``name`` (kN, psi, ...), converting the number."""
+        self.magnitude.set_unit(name)
+        self._fill_units()
+
+    def _display_unit(self) -> str:
+        """The unit to keep with the load: "" when it is the SI / US system's own unit."""
+        return self.magnitude.unit or ""
+
     def _update_custom_row(self) -> None:
         show = self.kind.currentData() != "pressure" and self.direction.currentData() is None
         self.form.setRowVisible(self.custom_widget, show)
@@ -555,13 +629,14 @@ class LoadDialog(_ItemDialog):
         if kind == "force" and self.where.currentData() == "location":
             loc = tuple(s_.model_value() for s_ in self.loc)
             return self.project.make_load("force", -1, (), self.magnitude.model_value(), vec, name,
-                                          location=loc), self.old
+                                          location=loc, display_unit=self._display_unit()), self.old
         checked = self.picker.checked()
         if not checked or not checked[1]:
             raise ValueError(_nothing_selected(self.picker.dims))
         return self.project.make_load(kind, checked[0], checked[1], self.magnitude.model_value(),
                                       None if kind == "pressure" else vec, name,
-                                      self.distribution.currentData()), self.old
+                                      self.distribution.currentData(),
+                                      display_unit=self._display_unit()), self.old
 
 
 class SplitLineDialog(_ItemDialog):
@@ -721,6 +796,91 @@ class MeshControlDialog(_ItemDialog):
         return self.project.make_mesh_control(checked[0], checked[1], self.size.model_value(), name), self.old
 
 
+class BodyPicker(EntityPicker):
+    """Pick bodies (3D: volumes, 2D: faces). In 3D a click on a face, edge or point in the view
+    selects the body it belongs to."""
+
+    def __init__(self, project: Project, parent=None) -> None:
+        super().__init__(project, [project.model_dim], parent)
+        self.groups_combo.setVisible(any(g[1] == project.model_dim for g in project.named_groups()))
+
+    def on_view_selection(self, dim: int, tags: list) -> None:
+        if not self.sync.isChecked():
+            return
+        d = self.project.model_dim
+        self.set_checked(d, tags if dim == d else self.project.bodies_of(dim, tags))
+
+    def preview(self):
+        """What to highlight in the view: the bodies' faces in 3D, the faces themselves in 2D."""
+        checked = self.checked()
+        if not checked or not checked[1]:
+            return None
+        d, tags = checked
+        return (d - 1, self.project.body_faces(tags)) if d == 3 else (d, tags)
+
+
+class MaterialAssignmentDialog(_ItemDialog):
+    """Give some bodies their own material (the other bodies keep the model's main material)."""
+
+    def __init__(self, project: Project, assignment: MaterialAssignment | None = None, selection=None,
+                 material: Material | None = None, parent=None) -> None:
+        super().__init__(project, "Edit body material" if assignment else "Material of bodies", parent)
+        self.old = assignment
+        self.name = QtWidgets.QLineEdit(assignment.name if assignment else "")
+        self.name.setPlaceholderText("automatic")
+        self.material = QtWidgets.QComboBox()
+        self.material.setMinimumWidth(240)
+        new = QtWidgets.QPushButton("New...")
+        new.setToolTip("Define a custom material")
+        new.clicked.connect(self._new_material)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.material, 1)
+        row.addWidget(new)
+        self.form.addRow("Name", self.name)
+        self.form.addRow("Material", row)
+        self._fill_materials(assignment.material if assignment else material)
+        self.picker = BodyPicker(project)
+        if assignment:
+            self.picker.set_checked(assignment.dim, assignment.tags)
+        elif selection:
+            self.picker.on_view_selection(*selection)
+        body = "volume" if project.model_dim == 3 else "face"
+        self._finish_layout(self.picker, f"Click a {body} of the body in the 3D view (Ctrl+click for several) "
+                                         "or tick the bodies in the list.")
+        main = project.material.name if project.material else "none yet"
+        self.layout().insertWidget(1, _help(
+            f"The other bodies keep the model's material ({main}). Bodies that touch are bonded: they "
+            "share the nodes on the faces between them. New shape > Two bonded blocks / strips makes a "
+            "test model; a STEP file with several solids works too."))
+
+    def _fill_materials(self, current: Material | None) -> None:
+        self.material.clear()
+        mats = list(MATERIAL_LIBRARY.values()) + list(self.project.custom_materials)
+        if current is not None and current not in mats:
+            mats.append(current)
+        for m in mats:
+            self.material.addItem(f"{m.name}  (E {units.fmt(m.E, 'stress', 4)}, "
+                                  f"Sy {units.fmt(m.yield_strength, 'stress', 4)})", m)
+        if current is not None:
+            self.material.setCurrentIndex(mats.index(current))
+        elif self.project.material in mats and len(mats) > 1:
+            # suggest a material other than the main one
+            self.material.setCurrentIndex(1 if mats.index(self.project.material) == 0 else 0)
+
+    def _new_material(self) -> None:
+        dlg = CustomMaterialDialog(self)
+        if dlg.exec() and dlg.material is not None:
+            self.project.custom_materials.append(dlg.material)
+            self._fill_materials(dlg.material)
+
+    def _build(self):
+        checked = self.picker.checked()
+        if not checked or not checked[1]:
+            raise ValueError("Select at least one body: click it in the 3D view or tick it in the list.")
+        name = self.name.text().strip() or (self.old.name if self.old else None)
+        return self.project.make_material_assignment(checked[1], self.material.currentData(), name), self.old
+
+
 # ---------------------------------------------------------------------------
 # Material library
 # ---------------------------------------------------------------------------
@@ -788,17 +948,62 @@ class CustomMaterialDialog(QtWidgets.QDialog):
 
 
 class MaterialLibraryDialog(QtWidgets.QDialog):
-    """Browse the material library, add custom materials and assign one to the model."""
+    """The material library, laid out like SolidWorks': libraries > categories > materials on
+    the left (with a search box), the selected material's properties on the right.
+
+    Libraries: the built-in materials; the libraries installed with SolidWorks, read from its
+    installation when it is on this PC (:mod:`fea.sldmat`); and this project's own custom
+    materials. Materials that cannot be used (no elastic modulus, ...) are greyed, with the reason.
+    """
 
     assigned = QtCore.Signal(object)
 
-    COLUMNS = ["Material", "E", "ν", "G", "Yield strength", "Density", "α", "Condition"]
+    BUILT_IN = "Built-in materials"
+    CUSTOM = "Custom materials (this project)"
+    #: categories in SolidWorks' order (others follow in the order met)
+    CATEGORY_ORDER = ["Steel", "Iron", "Aluminium Alloys", "Copper Alloys", "Titanium Alloys", "Zinc Alloys",
+                      "Other Alloys", "Plastics", "Other Metals", "Other Non-metals"]
+    ROLE = QtCore.Qt.UserRole
 
-    def __init__(self, project: Project, parent=None) -> None:
+    def __init__(self, project: Project, parent=None, libraries=None) -> None:
         super().__init__(parent)
         self.project = project
-        self.setWindowTitle("Material library")
+        self.for_bodies: Material | None = None
+        self.setWindowTitle("Material")
+        if libraries is None:
+            try:
+                from ..sldmat import solidworks_materials
+
+                libraries = solidworks_materials()
+            except Exception:                    # an unreadable SolidWorks library: built-in only
+                libraries = []
+        self.libraries = list(libraries)
         layout = QtWidgets.QVBoxLayout(self)
+        split = QtWidgets.QSplitter()
+        left = QtWidgets.QWidget()
+        lv = QtWidgets.QVBoxLayout(left)
+        lv.setContentsMargins(0, 0, 0, 0)
+        self.search = QtWidgets.QLineEdit()
+        self.search.setPlaceholderText("Search...")
+        self.search.setClearButtonEnabled(True)
+        lv.addWidget(self.search)
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setUniformRowHeights(True)
+        lv.addWidget(self.tree, 1)
+        split.addWidget(left)
+        right = QtWidgets.QWidget()
+        rv = QtWidgets.QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
+        self.title = QtWidgets.QLabel()
+        font = self.title.font()
+        font.setPointSizeF(font.pointSizeF() * 1.25)
+        font.setBold(True)
+        self.title.setFont(font)
+        self.source = QtWidgets.QLabel()
+        self.source.setStyleSheet(_HELP_STYLE)
+        self.note = QtWidgets.QLabel()
+        self.note.setWordWrap(True)
         top = QtWidgets.QHBoxLayout()
         top.addWidget(QtWidgets.QLabel("Units:"))
         self.units = QtWidgets.QComboBox()
@@ -808,87 +1013,253 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
         top.addStretch(1)
         self.current = QtWidgets.QLabel()
         top.addWidget(self.current)
-        layout.addLayout(top)
-        self.table = QtWidgets.QTableWidget(0, len(self.COLUMNS))
-        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.table = QtWidgets.QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Property", "Value", "Units"])
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
-        self.table.doubleClicked.connect(self._assign)
-        layout.addWidget(self.table, 1)
-        layout.addWidget(_help("Typical room-temperature values (MatWeb / ASM). G = E / (2(1+ν)); density is used for gravity, "
-                               "thermal expansion α for a temperature change. "
-                               "Units of the solver: mm, N, MPa. Double-click a row to assign it."))
+        self.table.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)   # the last column stretches
+        rv.addLayout(top)
+        rv.addWidget(self.title)
+        rv.addWidget(self.source)
+        rv.addWidget(self.table, 1)
+        rv.addWidget(self.note)
+        rv.addWidget(_help("The solver uses E, ν (isotropic, linear elastic), the yield strength for the "
+                           "factor of safety, density for gravity and α for a temperature change. "
+                           "G is E / (2(1+ν)). Double-click a material to apply it."))
+        split.addWidget(right)
+        split.setStretchFactor(0, 2)
+        split.setStretchFactor(1, 3)
+        layout.addWidget(split, 1)
         buttons = QtWidgets.QHBoxLayout()
         self.new_btn = QtWidgets.QPushButton("New custom material...")
-        self.assign_btn = QtWidgets.QPushButton("Assign to model")
+        self.bodies_btn = QtWidgets.QPushButton("Assign to bodies...")
+        self.bodies_btn.setToolTip("Use the selected material for some bodies only (a part made of several "
+                                   "bonded pieces)")
+        self.bodies_btn.setEnabled(project.has_model)
+        self.assign_btn = QtWidgets.QPushButton("Apply")
+        self.assign_btn.setToolTip("Assign the selected material to the model")
         self.assign_btn.setDefault(True)
         close = QtWidgets.QPushButton("Close")
         buttons.addWidget(self.new_btn)
         buttons.addStretch(1)
+        buttons.addWidget(self.bodies_btn)
         buttons.addWidget(self.assign_btn)
         buttons.addWidget(close)
         layout.addLayout(buttons)
         self.new_btn.clicked.connect(self._new)
         self.assign_btn.clicked.connect(self._assign)
+        self.bodies_btn.clicked.connect(self._assign_bodies)
         close.clicked.connect(self.accept)
-        self.units.currentTextChanged.connect(self._fill)
-        self.resize(820, 460)
+        self.units.currentTextChanged.connect(lambda _u: self._show())
+        self.search.textChanged.connect(self._filter)
+        self.tree.currentItemChanged.connect(lambda *_: self._show())
+        self.tree.itemDoubleClicked.connect(lambda it, _c: self._assign() if it.data(0, self.ROLE) else None)
+        self.resize(980, 600)
+        split.setSizes([380, 600])
         self._fill()
+        if not (project.material is not None and self.select(project.material)):
+            self.select(self.BUILT_IN, None)
+
+    # ------------------------------------------------------------------ the tree
+    def entries(self):
+        """Every material in the tree, as :class:`fea.sldmat.LibraryMaterial` (built-in first)."""
+        from ..materials import MATERIAL_CATEGORIES
+        from ..sldmat import LibraryMaterial
+
+        out = [LibraryMaterial(self.BUILT_IN, MATERIAL_CATEGORIES.get(n, "Other"), n, m)
+               for n, m in MATERIAL_LIBRARY.items()]
+        out += self.libraries
+        out += [LibraryMaterial(self.CUSTOM, "Custom", m.name, m) for m in self.project.custom_materials]
+        return out
+
+    def materials(self) -> list[Material]:
+        """The usable materials, in tree order."""
+        return [e.material for e in self.entries() if e.material is not None]
+
+    def _category_key(self, name: str):
+        return (self.CATEGORY_ORDER.index(name) if name in self.CATEGORY_ORDER else len(self.CATEGORY_ORDER), )
+
+    def _fill(self) -> None:
+        self.tree.clear()
+        libs: dict[str, QtWidgets.QTreeWidgetItem] = {}
+        cats: dict[tuple[str, str], QtWidgets.QTreeWidgetItem] = {}
+        grey = self.palette().color(QtGui.QPalette.Disabled, QtGui.QPalette.Text)
+        entries = self.entries()
+        order = {c: i for i, c in enumerate(dict.fromkeys(e.category for e in entries))}
+        groups: dict[str, list] = {}
+        for e in entries:
+            groups.setdefault(e.library, []).append(e)
+        for lib in [self.BUILT_IN] + [k for k in groups if k not in (self.BUILT_IN, self.CUSTOM)] + [self.CUSTOM]:
+            top = QtWidgets.QTreeWidgetItem([lib])
+            top.setIcon(0, self.style().standardIcon(QtWidgets.QStyle.SP_DirIcon))
+            self.tree.addTopLevelItem(top)
+            libs[lib] = top
+            items = sorted(groups.get(lib, []),
+                           key=lambda e: (self._category_key(e.category), order[e.category]))
+            for e in items:
+                key = (lib, e.category)
+                if key not in cats:
+                    cats[key] = QtWidgets.QTreeWidgetItem(top, [e.category])
+                it = QtWidgets.QTreeWidgetItem(cats[key], [e.name])
+                it.setData(0, self.ROLE, e)
+                if e.material is None:
+                    it.setForeground(0, grey)
+                    it.setToolTip(0, f"Cannot be used: {e.problem}")
+                elif e.note:
+                    it.setToolTip(0, e.note)
+            if lib == self.CUSTOM and not groups.get(lib):
+                hint = QtWidgets.QTreeWidgetItem(top, ["(none yet - New custom material...)"])
+                hint.setForeground(0, grey)
+        libs[self.BUILT_IN].setExpanded(True)
+        for (lib, _cat), it in cats.items():
+            if lib == self.BUILT_IN:
+                it.setExpanded(True)
+        self.current.setText(f"Assigned: <b>{self.project.material.name}</b>" if self.project.material
+                             else "Assigned: <i>none</i>")
+
+    def _leaves(self):
+        it = QtWidgets.QTreeWidgetItemIterator(self.tree)
+        while it.value():
+            item = it.value()
+            if item.data(0, self.ROLE) is not None:
+                yield item
+            it += 1
+
+    def select(self, what, library: str | None = None) -> bool:
+        """Select a material (a :class:`Material`, or a name, optionally in ``library``); with
+        ``what`` a library name and no material, select that library. True if found."""
+        for item in self._leaves():
+            e = item.data(0, self.ROLE)
+            hit = (e.material == what if isinstance(what, Material) else
+                   e.name == what and (library is None or e.library == library))
+            if hit:
+                parent = item.parent()
+                while parent is not None:
+                    parent.setHidden(False)
+                    parent.setExpanded(True)
+                    parent = parent.parent()
+                item.setHidden(False)
+                self.tree.setCurrentItem(item)
+                self.tree.scrollToItem(item)
+                return True
+        if isinstance(what, str) and library is None:
+            for i in range(self.tree.topLevelItemCount()):
+                if self.tree.topLevelItem(i).text(0) == what:
+                    self.tree.setCurrentItem(self.tree.topLevelItem(i))
+                    return True
+        return False
+
+    def entry(self):
+        """The selected tree entry (:class:`fea.sldmat.LibraryMaterial`), or None."""
+        it = self.tree.currentItem()
+        return it.data(0, self.ROLE) if it is not None else None
+
+    def _filter(self, text: str) -> None:
+        """Show only the materials whose name (or category) contains every word typed."""
+        words = [w for w in "".join(c if c.isalnum() else " " for c in text.lower()).split()]
+
+        def visit(item) -> bool:
+            e = item.data(0, self.ROLE)
+            if e is not None:
+                hay = "".join(c for c in f"{e.name} {e.category}".lower() if c.isalnum())
+                show = all(w in hay for w in words)
+            else:
+                show = False
+                for i in range(item.childCount()):
+                    show = visit(item.child(i)) or show
+                if not words:
+                    show = True
+                elif show:
+                    item.setExpanded(True)
+            item.setHidden(not show)
+            return show
+
+        for i in range(self.tree.topLevelItemCount()):
+            visit(self.tree.topLevelItem(i))
+
+    # ------------------------------------------------------------------ the properties panel
+    def _show(self) -> None:
+        e = self.entry()
+        if e is None:
+            it = self.tree.currentItem()
+            self.title.setText(it.text(0) if it is not None else "")
+            self.source.setText("Select a material to see its properties")
+            self.note.setText("")
+            self.table.setRowCount(0)
+            self.assign_btn.setEnabled(False)
+            self.bodies_btn.setEnabled(False)
+            return
+        m = e.material
+        self.title.setText(e.name)
+        self.source.setText(f"{e.library} / {e.category}")
+        unit = self.units.currentText()
+        f = STRESS_UNITS[unit]
+        rows = []
+        if m is not None:
+            dens = (f"{units.to_display(m.density, 'density'):.4g}", units.unit("density")) if m.density else ("-", "")
+            alpha = (f"{units.to_display(m.alpha, 'expansion'):.4g}", units.unit("expansion")) if m.alpha else ("-", "")
+            rows = [("Elastic modulus E", _fmt(m.E * f), unit), ("Poisson's ratio ν", f"{m.nu:g}", ""),
+                    ("Shear modulus G", _fmt(m.G * f), unit),
+                    ("Yield strength" + (" (tensile used)" if e.note else ""), _fmt(m.yield_strength * f), unit),
+                    ("Tensile strength", _fmt(e.tensile_strength * f) if e.tensile_strength else "-",
+                     unit if e.tensile_strength else ""),
+                    ("Mass density", *dens), ("Thermal expansion α", *alpha)]
+            if m.description and e.library == self.BUILT_IN:
+                rows.append(("Condition", m.description, ""))
+        self.table.setRowCount(len(rows))
+        for r, cells in enumerate(rows):
+            for c, text in enumerate(cells):
+                item = QtWidgets.QTableWidgetItem(text)
+                if c == 1:
+                    item.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+                self.table.setItem(r, c, item)
+        _fit_table(self, self.table)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        if m is None:
+            self.note.setStyleSheet("color: #c0392b;")
+            self.note.setText(f"This material cannot be used: {e.problem}.")
+        else:
+            self.note.setStyleSheet(_HELP_STYLE)
+            self.note.setText(e.note[:1].upper() + e.note[1:] + "." if e.note else "")
+        self.assign_btn.setEnabled(m is not None)
+        self.bodies_btn.setEnabled(m is not None and self.project.has_model)
 
     def showEvent(self, e: QtGui.QShowEvent) -> None:
         super().showEvent(e)
         _fit_table(self, self.table)
 
-    def materials(self) -> list[Material]:
-        return list(MATERIAL_LIBRARY.values()) + list(self.project.custom_materials)
-
-    def _fill(self) -> None:
-        unit = self.units.currentText()
-        mats = self.materials()
-        self.table.setRowCount(len(mats))
-        self.table.setHorizontalHeaderLabels(
-            [c if c in ("Material", "ν", "Condition") else (f"Density ({units.unit('density')})" if c == "Density"
-                                                           else f"α ({units.unit('expansion')})" if c == "α"
-                                                           else f"{c} ({unit})")
-             for c in self.COLUMNS])
-        for r, m in enumerate(mats):
-            v = m.in_units(unit)
-            cells = [m.name, _fmt(v["E"]), f"{m.nu:g}", _fmt(v["G"]), _fmt(v["yield_strength"]),
-                     (f"{units.to_display(m.density, 'density'):.4g}" if units.is_us() else f"{m.density:,.0f}")
-                     if m.density else "-",
-                     f"{units.to_display(m.alpha, 'expansion'):.3g}" if m.alpha else "-", m.description]
-            for c, text in enumerate(cells):
-                item = QtWidgets.QTableWidgetItem(text)
-                if 1 <= c <= 6:
-                    item.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
-                if m is self.project.material:
-                    font = item.font()
-                    font.setBold(True)
-                    item.setFont(font)
-                self.table.setItem(r, c, item)
-        _fit_table(self, self.table)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        self.current.setText(f"Assigned: <b>{self.project.material.name}</b>" if self.project.material
-                             else "Assigned: <i>none</i>")
-
+    # ------------------------------------------------------------------ buttons
     def _new(self) -> None:
         dlg = CustomMaterialDialog(self)
         if dlg.exec() and dlg.material is not None:
             self.project.custom_materials.append(dlg.material)
             self._fill()
-            self.table.selectRow(self.table.rowCount() - 1)
+            self._filter(self.search.text())
+            self.select(dlg.material.name, self.CUSTOM)
+
+    def _selected_material(self) -> Material | None:
+        e = self.entry()
+        if e is None or e.material is None:
+            QtWidgets.QMessageBox.information(self, "Material", "Select a material first." if e is None
+                                              else f"{e.name} cannot be used: {e.problem}.")
+            return None
+        return e.material
+
+    def _assign_bodies(self) -> None:
+        m = self._selected_material()
+        if m is not None:
+            self.for_bodies = m
+            self.accept()
 
     def _assign(self, *_args) -> None:
-        row = self.table.currentRow()
-        if row < 0:
-            QtWidgets.QMessageBox.information(self, "Material library", "Select a material first.")
+        m = self._selected_material()
+        if m is None:
             return
-        m = self.materials()[row]
         self.project.set_material(m)
         self.assigned.emit(m)
-        self._fill()
+        self.current.setText(f"Assigned: <b>{m.name}</b>")
 
 
 def _fit_table(dialog: QtWidgets.QDialog, table: QtWidgets.QTableWidget, pad: int = 18) -> None:
@@ -1180,6 +1551,85 @@ class ReportDialog(QtWidgets.QDialog):
         self.resize(820, 420)
 
 
+class MathDialog(QtWidgets.QDialog):
+    """Show the math: D, one element's B and k_e, K, F, the reduced system, u, strain, stress and
+    the reactions of the solved model, with its own numbers (see :mod:`fea.explain`)."""
+
+    def __init__(self, result, parent=None) -> None:
+        super().__init__(parent)
+        from .. import explain
+
+        self._explain = explain
+        self.result = result
+        self.setWindowTitle("Show the math")
+        layout = QtWidgets.QVBoxLayout(self)
+        top = QtWidgets.QHBoxLayout()
+        self.block = QtWidgets.QComboBox()
+        for name, n in explain.element_count(result):
+            self.block.addItem(f"{name} ({n})", n)
+        self.element = QtWidgets.QSpinBox()
+        self.element.setMinimum(1)
+        self.element.setToolTip("Element number within the chosen type")
+        top.addWidget(QtWidgets.QLabel("Element type"))
+        top.addWidget(self.block)
+        top.addWidget(QtWidgets.QLabel("Element"))
+        top.addWidget(self.element)
+        top.addStretch(1)
+        layout.addLayout(top)
+        n = result.load_case.n_dofs
+        layout.addWidget(_help(
+            f"The steps of the solve with this model's numbers, in the solver's units (mm, N, MPa). "
+            f"Whole matrices are printed up to {explain.MAX_SIZE} rows; this model has {n} unknowns"
+            + (". " if n <= explain.MAX_SIZE else " - mesh a 2D shape coarsely with linear elements to see all "
+               "of K. ")
+            + "Pick an element to see its B, kₑ, strains and stresses."))
+        self.view = QtWidgets.QTextBrowser()
+        self.view.setOpenExternalLinks(False)
+        layout.addWidget(self.view, 1)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        copy = buttons.addButton("Copy", QtWidgets.QDialogButtonBox.ActionRole)
+        copy.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(self.view.toPlainText()))
+        self.save_btn = buttons.addButton("Save HTML...", QtWidgets.QDialogButtonBox.ActionRole)
+        self.save_btn.clicked.connect(lambda: self.save())
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.block.currentIndexChanged.connect(self._block_changed)
+        self.element.valueChanged.connect(lambda _v: self._show())
+        self.resize(900, 700)
+        self._block_changed()
+
+    def _block_changed(self, *_args) -> None:
+        self.element.blockSignals(True)
+        self.element.setMaximum(max(1, int(self.block.currentData() or 1)))
+        self.element.setValue(1)
+        self.element.blockSignals(False)
+        self._show()
+
+    def html(self) -> str:
+        return self._explain.explain_html(self.result, block=max(0, self.block.currentIndex()),
+                                          element=self.element.value() - 1)
+
+    def _show(self) -> None:
+        try:
+            page = self.html()
+        except Exception as exc:          # e.g. an element type the page cannot explain
+            page = f"<p style='color:#c0392b'>Cannot show this element: {exc}</p>"
+        bar = self.view.verticalScrollBar().value()
+        self.view.setHtml(page)
+        self.view.verticalScrollBar().setValue(bar)
+
+    def save(self, path: str | None = None) -> str | None:
+        if not path:
+            path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save the math", "fea math.html",
+                                                            "Web page (*.html)")
+            if not path:
+                return None
+        from pathlib import Path
+
+        Path(path).write_text(self.html(), encoding="utf-8")
+        return str(path)
+
+
 class ConvergenceDialog(QtWidgets.QDialog):
     """Settings for the automatic mesh convergence study."""
 
@@ -1418,9 +1868,10 @@ class GraphDialog(QtWidgets.QDialog):
         self.figure.clear()
         ax = self.figure.add_subplot(111)
         ax.plot(pos, val, color=series, linewidth=2, marker="o", markersize=4.5,
-                markeredgecolor="white", markeredgewidth=0.8)
+                markeredgecolor="white", markeredgewidth=0.8, label=q)
         if val.size and val.min() < 0 < val.max():
             ax.axhline(0, color=muted, linewidth=0.8)
+        self.yield_state = self._draw_yield(ax, q, val, unit)
         ax.set_title(f"{q} along {axis}", loc="left", fontsize=11, color=ink)
         ax.set_xlabel(f"position {axis} ({units.unit('length')})", fontsize=9, color=muted)
         ax.set_ylabel(f"{q}" + (f" ({unit})" if unit else ""), fontsize=9, color=muted)
@@ -1437,6 +1888,55 @@ class GraphDialog(QtWidgets.QDialog):
         self.canvas.draw_idle()
         self.note.setText(f"Each point is one of {self.slices.value()} slices along {axis}; the value is the "
                           f"{self.stat.currentText().lower()} of the nodes in that slice.")
+
+    #: one colour and dash per material (in the order of result.materials), never cycled past 4
+    _YIELD_STYLES = [("#c62828", "--"), ("#6a1b9a", "-."), ("#ef6c00", ":"), ("#00695c", (0, (5, 2, 1, 2)))]
+
+    def _draw_yield(self, ax, q: str, val: np.ndarray, unit: str) -> dict | None:
+        """Yield strength as a dashed line with a legend entry, for von Mises and Tresca stress;
+        a model of several materials gets a line per material, each compared with the highest
+        stress inside that material.
+
+        A yield strength far above the curve would squash it, so then only the legend says it.
+        """
+        r = self.result
+        mats = list(getattr(r, "materials", None) or [getattr(r, "material", None)])
+        if q not in ("von Mises stress", "Tresca stress") or not val.size or not all(
+                getattr(m, "yield_strength", None) for m in mats):
+            return None
+        u = f" {unit}" if unit else ""
+        top = max(float(np.max(val)), 0.0)
+        if len(mats) == 1:
+            groups = [(mats[0], float(np.max(val)), "Yield strength")]
+        else:
+            groups = []
+            for i, (m, nodes) in enumerate(zip(mats, r.region_nodes())):
+                own = units.to_display(np.asarray(r.material_field(q, i), dtype=float), "stress")
+                groups.append((m, float(np.max(own[nodes])) if len(nodes) else 0.0, f"Yield {m.name}"))
+            top = max([top] + [g[1] for g in groups])
+        lines = []
+        for k, (m, vmax, name) in enumerate(groups):
+            sy = float(units.to_display(m.yield_strength, "stress"))
+            exceeded = vmax > sy
+            if exceeded:
+                label = f"{name} {sy:.4g}{u}: exceeded (max {vmax:.4g}{u})"
+            else:
+                label = f"{name} {sy:.4g}{u}: not reached" + (f" (factor of safety {sy / vmax:.3g})"
+                                                              if vmax > 0 else "")
+            drawn = sy <= 1.5 * top
+            color, dash = self._YIELD_STYLES[min(k, len(self._YIELD_STYLES) - 1)]
+            style = dict(color=color, linestyle=dash, linewidth=1.5, label=label)
+            if drawn:
+                ax.axhline(sy, **style)
+            else:
+                ax.plot([], [], **style)                  # legend entry only
+            lines.append({"value": sy, "max": vmax, "exceeded": exceeded, "drawn": drawn, "label": label,
+                          "material": m.name})
+        ax.legend(loc="best", fontsize=8.5, frameon=False)
+        state = dict(lines[0])
+        state.update(lines=lines, exceeded=any(x["exceeded"] for x in lines),
+                     drawn=any(x["drawn"] for x in lines))
+        return state
 
     def _export(self) -> None:
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export graph data", "graph.csv", "CSV (*.csv)")

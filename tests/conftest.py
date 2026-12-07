@@ -22,6 +22,9 @@ os.environ["MPLBACKEND"] = "Agg"
 import tempfile  # noqa: E402
 
 os.environ["FEA_APP_SETTINGS"] = os.path.join(tempfile.mkdtemp(prefix="fea-tests-"), "settings.ini")
+# the material library does not read the SolidWorks libraries of this PC (tests that need one
+# point this at tests/data)
+os.environ["FEA_SOLIDWORKS_MATERIALS"] = ""
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:

@@ -50,7 +50,7 @@ python -m fea version
 ```
 
 ```
-fea     0.2.0
+fea     0.3.0
 gmsh    4.15.2
 numpy   2.5.5
 python  3.15.2  (...\.venv\Scripts\python.exe)
@@ -71,12 +71,12 @@ python -m fea app part.step            &REM open a model directly
 | **Open...** | a saved project (`.feaproj`), STEP / IGES / BREP, SolidWorks `.sldprt`, STL, Gmsh `.geo` or `.msh` |
 | **Save** | the whole set-up (part, split lines, fixtures, loads, mesh controls, material, settings, units) in one `.feaproj` file; with *File → Save mesh and results in project files* also the mesh, and opening then solves it again. *File → Open recent* lists the last 8 files |
 | **‹ ›** | **Undo / Redo** (Ctrl+Z / Ctrl+Y) of any change to the set-up, also across split lines |
-| **New shape...** | rectangle or plate with hole (2D, x-y plane), box or cylinder (3D) |
+| **New shape...** | rectangle or plate with hole (2D, x-y plane), box or cylinder (3D), or two bonded strips / blocks (two bodies, for two materials) |
 | **Select: Faces / Edges / Points** | what a click in the 3D view selects. Ctrl+click adds or removes, and clicking empty space clears |
 | **Split line** | divide faces (2D: edges) with a **plane** or a **circle** so a fixture or load can act on part of a face, like a SolidWorks split line. Existing fixtures and loads follow the pieces; deleting or editing a split line rebuilds the geometry from before the first split |
 | **Add fixture** | **Fixed** in all directions or only in chosen X/Y/Z directions; **Roller / slider** (no motion through a face of any orientation, flat or curved, free to slide along it); **Pin / hinge** on a round hole (rotates about the hole's axis, optionally no sliding along it); **Enforced displacement** (chosen directions move by a set amount, the others are free) |
 | **Add load** | **Force** (N with a direction; **Total** = shared by the selection, **Per item** = each selected point/edge/face gets the full force, like SolidWorks), **Pressure** (MPa, normal to the surface, + pushes in), **Traction** (MPa, with a direction) **Moment** (N·mm about an axis; 2D: ±Z) or **Bearing load** (N, a pin pushing on a round hole: cosine pressure over the half facing the load, scaled to the exact force). A force can also act at **any point on the part**: click it in the view (*Pick on model*) or type x, y, z |
-| **Material library** | the built-in materials table (MPa / GPa / psi / ksi), add your own, assign one to the model |
+| **Material library** | like SolidWorks' material dialog: libraries > categories > materials with search and a properties panel (MPa / GPa / psi / ksi). Built-in materials, SolidWorks' own libraries read from its installation when SolidWorks is on the PC (`fea/sldmat.py`), and your own custom materials; assign one to the model. *Model → Material of bodies...* gives chosen bodies (volumes; 2D: faces) their own material; bodies that touch are bonded |
 | **Mesh** | (*Model → Mesh control...* adds smaller elements on chosen points / edges / faces, growing to the normal size further away.) Element size (automatic = half the part's typical section thickness, so about 2 elements through thin sections) and **quadratic elements by default**. Linear elements (tri3/quad4/tet4) are far too stiff in bending; the Checks panel and Solve warn about them and about too-coarse meshes |
 | **Solve** | static analysis, optionally with gravity and a uniform **temperature change ΔT** (uses the material's thermal expansion α); results view, sidebar summary and solver report. Meshing, solving and convergence run in a background thread with a progress window (solves can be cancelled) |
 | **Convergence** | automatic mesh convergence study (adaptive or uniform refinement) with table and charts |
@@ -94,8 +94,12 @@ mark where the shown field is largest and smallest, with values and coordinates 
 **Animate** swings the part between its undeformed and deformed shape.
 **Section** cuts a 3D part with an X / Y / Z plane to show the results inside; **Probe** reads
 the result where you click (nearest node; also von Mises, displacement and factor of safety);
-**Save: Picture... / Report...** export the view (PNG / JPG) and an analysis report (PDF or
-HTML: model, loads, mesh, peaks with locations, reactions per support, equilibrium checks).
+**Save: Picture... / Report... / Data...** export the view (PNG / JPG), an analysis report (PDF or
+HTML: model, loads, mesh, peaks with locations, reactions per support, equilibrium checks) and
+every result at every node (CSV table or ParaView `.vtu`). The colour bar marks the yield
+strength of each material (von Mises, Tresca) and factor of safety = 1 when they are reached.
+**Math...** writes out the solve with the model's own numbers: D, one element's B and kₑ, K, F,
+the reduced K u = F, u, strains, stresses and reactions.
 **View → Units** shows and takes every value in SI (mm, N, MPa) or US (in, lbf, psi).
 **Help → Verification benchmarks** solves problems with known answers and compares them with
 hand calculations ([docs/VERIFICATION.md](docs/VERIFICATION.md)).
@@ -370,6 +374,7 @@ Built-in library (`python -m fea materials`), typical room-temperature values:
 | Steel AISI 4140 | 205,000 | 0.29 | 79,457 | 417 | 7,850 | 12.3 | annealed |
 | Stainless Steel 304 | 193,000 | 0.29 | 74,806 | 215 | 8,000 | 17.3 | annealed |
 | Aluminum 6061-T6 | 68,900 | 0.33 | 25,902 | 276 | 2,700 | 23.6 | T6 |
+| Aluminum 6063-T6 | 68,900 | 0.33 | 25,902 | 214 | 2,700 | 23.4 | T6 (extrusions) |
 | Aluminum 7075-T6 | 71,700 | 0.33 | 26,955 | 503 | 2,810 | 23.6 | T6 |
 | Aluminum 2024-T3 | 73,100 | 0.33 | 27,481 | 345 | 2,780 | 23.2 | T3 |
 | Titanium Ti-6Al-4V | 113,800 | 0.342 | 42,399 | 880 | 4,430 | 8.6 | Grade 5, annealed |
@@ -455,12 +460,16 @@ lc = LoadCase(mesh, thickness=10.0)
 lc.fix("fixed")
 lc.point_load((0, -500), group="tip_top")
 result = solve_static(lc, get_material("A36"), plane="stress")   # 2D: "stress" or "strain"
-# optional: gravity=(0, -9.81) [m/s^2], body_force=(X, Y) [N/mm^3], alpha=..., delta_T=...
+# optional: gravity=(0, -9.81) [m/s^2], body_force=(X, Y) [N/mm^3], alpha=..., delta_T=...,
+#           materials={body tag: Material} for bodies made of another material
 print(result.summary())               # peaks, reactions, equilibrium and compatibility checks
 result.displacement                    # (n_nodes, ndim) mm
 result.nodal_stress                    # (n_nodes, 6) [sxx, syy, szz, tyz, txz, txy] MPa
 result.von_mises, result.factor_of_safety, result.principal, result.tresca
 result.field("Stress XX")              # any of fea.solver.FIELDS
+
+from fea.export import export_csv, export_vtu    # results per node: CSV / ParaView
+from fea.explain import explain_html            # "show the math" as an HTML page
 ```
 
 ### The governing equations and where they are used
@@ -483,7 +492,7 @@ Verified against exact solutions (tests in `tests/test_solver.py`):
 - **Hanging bar:** under gravity, the tip deflection matches ρgL²/2E and the reactions equal the weight.
 - **Thick-walled cylinder:** under internal pressure, the radial displacement matches the Lamé solution.
 
-End to end through the app's model layer (geometry → Gmsh mesh → solve), `python -m fea verify` runs eight benchmarks against hand calculations; see [docs/VERIFICATION.md](docs/VERIFICATION.md).
+End to end through the app's model layer (geometry → Gmsh mesh → solve), `python -m fea verify` runs nine benchmarks (one with two materials) against hand calculations; see [docs/VERIFICATION.md](docs/VERIFICATION.md).
 
 ### Automatic mesh convergence
 

@@ -162,6 +162,12 @@ class ElementResults:
     dV: np.ndarray            # (e, q) volume weights (times thickness in 2D)
     strain: np.ndarray        # (e, q, 6) full 3D strain, engineering shear
     stress: np.ndarray        # (e, q, 6) full 3D stress
+    material_index: np.ndarray | None = None   # (e,) index into StaticResult.materials (None: all 0)
+
+    def material_indices(self) -> np.ndarray:
+        if self.material_index is None:
+            return np.zeros(len(self.block), dtype=np.int64)
+        return self.material_index
 
     @property
     def volume(self) -> np.ndarray:
@@ -187,6 +193,19 @@ class StaticResult:
     body_force: np.ndarray | None = None
     alpha: float = 0.0
     delta_T: float = 0.0
+    materials: list = field(default_factory=list)   # all materials, [0] = ``material``
+    alphas: list = field(default_factory=list)      # thermal expansion used for each of them
+    #: several materials: nodal stress / strain averaged over each material's own elements,
+    #: (n_materials, n_nodes, 6) (zero at nodes outside it). Where materials meet,
+    #: ``nodal_stress`` takes the material with the larger von Mises stress.
+    material_stress: np.ndarray | None = None
+    material_strain: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if not self.materials:
+            self.materials = [self.material]
+        if not self.alphas:
+            self.alphas = [self.alpha] * len(self.materials)
 
     @property
     def mesh(self):
@@ -215,7 +234,59 @@ class StaticResult:
 
     @property
     def factor_of_safety(self) -> np.ndarray:
-        return cl.factor_of_safety(self.nodal_stress, self.material.yield_strength)
+        """Yield strength / von Mises stress. With several materials, each is checked against
+        its own stress (averaged over its own elements); where they meet, the lower factor."""
+        if self.material_stress is None:
+            return cl.factor_of_safety(self.nodal_stress, self.nodal_yield_strength)
+        fos = np.full(self.mesh.n_nodes, np.inf)
+        for i, (m, nodes) in enumerate(zip(self.materials, self.region_nodes())):
+            fos[nodes] = np.minimum(fos[nodes], cl.factor_of_safety(self.material_stress[i, nodes],
+                                                                   m.yield_strength))
+        return fos
+
+    def material_nodal_stress(self, index: int) -> np.ndarray:
+        """(n_nodes, 6) nodal stress of material ``index`` (its own elements only)."""
+        return self.nodal_stress if self.material_stress is None else self.material_stress[index]
+
+    def material_field(self, name: str, index: int) -> np.ndarray:
+        """A nodal field as seen from material ``index``: at a node where materials meet, the
+        value of that material's side (stress jumps there). Same as :meth:`field` for one material."""
+        if self.material_stress is None or name.startswith("Displacement"):
+            return self.field(name)
+        stress, strain = self.material_stress[index], self.material_strain[index]
+        if name == "von Mises stress":
+            return cl.von_mises(stress)
+        if name == "Factor of safety":
+            return cl.factor_of_safety(stress, self.materials[index].yield_strength)
+        if name.startswith("Max principal"):
+            return cl.principal_stresses(stress)[:, 0]
+        if name.startswith("Min principal"):
+            return cl.principal_stresses(stress)[:, 2]
+        if name == "Tresca stress":
+            return cl.tresca(stress)
+        if name.startswith("Stress "):
+            return stress[:, _VOIGT.index(name.split()[1])]
+        if name.startswith("Strain "):
+            return strain[:, _VOIGT.index(name.split()[1])]
+        raise KeyError(f"unknown field {name!r}; choose from {', '.join(FIELDS)}")
+
+    def region_nodes(self) -> list[np.ndarray]:
+        """For each material in :attr:`materials`: the nodes of its elements."""
+        out = [np.zeros(0, dtype=np.int64) for _ in self.materials]
+        for er in self.elements:
+            idx = er.material_indices()
+            for i in np.unique(idx):
+                out[i] = np.union1d(out[i], er.block.connectivity[idx == i].ravel())
+        return out
+
+    @property
+    def nodal_yield_strength(self) -> np.ndarray:
+        """Yield strength at each node (MPa). Where materials meet, the lower one."""
+        sy = np.full(self.mesh.n_nodes, np.inf)
+        for m, nodes in zip(self.materials, self.region_nodes()):
+            sy[nodes] = np.minimum(sy[nodes], m.yield_strength)
+        sy[~np.isfinite(sy)] = self.material.yield_strength
+        return sy
 
     def field(self, name: str) -> np.ndarray:
         """Nodal values of a result field (see :data:`FIELDS`)."""
@@ -281,12 +352,14 @@ class StaticResult:
 
     def summary(self) -> str:
         m = self.material
+        names = ", ".join(x.name for x in self.materials)
         lines = [f"Static solution: {self.mesh.n_nodes} nodes, {self.mesh.n_elements} elements, "
                  f"{self.load_case.n_dofs} dofs ({self.ndim}D"
                  + (f", plane {self.plane}, thickness {self.load_case.thickness:g} mm" if self.ndim == 2 else "")
-                 + f"), material {m.name}"]
+                 + (f"), material {m.name}" if len(self.materials) == 1 else f"), materials {names}")]
         if self.gravity is not None:
-            lines.append(f"  gravity {tuple(self.gravity)} m/s^2 (density {m.density:g} kg/m^3)")
+            dens = ", ".join(f"{x.density:g}" for x in self.materials)
+            lines.append(f"  gravity {tuple(self.gravity)} m/s^2 (density {dens} kg/m^3)")
         dmax, dn = self.peak("Displacement magnitude")
         vmax, vn = self.peak("von Mises stress")
         fos, fn = self.peak("Factor of safety")
@@ -296,7 +369,8 @@ class StaticResult:
         p = self.principal
         lines.append(f"  principal stress   sig1 max {p[:, 0].max():.6g} MPa, sig3 min {p[:, 2].min():.6g} MPa; "
                      f"Tresca max {self.tresca.max():.6g} MPa")
-        lines.append(f"  factor of safety   {fos:.4g} (yield {m.yield_strength:g} MPa, von Mises)"
+        sy = ", ".join(f"{x.yield_strength:g}" for x in self.materials)
+        lines.append(f"  factor of safety   {fos:.4g} (yield {sy} MPa, von Mises)"
                      + ("  <-- YIELDS" if fos < 1 else ""))
         R = self.reactions.sum(axis=0)
         F = self.applied.sum(axis=0)
@@ -323,7 +397,8 @@ class StaticResult:
 
 def solve_static(load_case: LoadCase, material: Material, *, plane: str = "stress",
                  gravity: tuple[float, ...] | None = None, body_force=None,
-                 alpha: float = 0.0, delta_T: float = 0.0) -> StaticResult:
+                 alpha: float = 0.0, delta_T: float = 0.0,
+                 materials: dict[int, Material] | None = None) -> StaticResult:
     """Solve the linear-elastic static problem.
 
     Parameters
@@ -334,49 +409,90 @@ def solve_static(load_case: LoadCase, material: Material, *, plane: str = "stres
     gravity : acceleration vector in m/s^2, e.g. ``(0, -9.81)`` or ``(0, 0, -9.81)``; the body
         force ``[X, Y, Z] = rho * g`` of governing equation 1.
     body_force : additional body force ``[X, Y, Z]`` in N/mm^3.
-    alpha, delta_T : thermal expansion coefficient (1/K) and uniform temperature change (K)
-        for the thermal strain of Hooke's law (default 0: no thermal load).
+    alpha, delta_T : thermal expansion coefficient (1/K) of ``material`` and uniform temperature
+        change (K) for the thermal strain of Hooke's law (default 0: no thermal load).
+    materials : optional ``{entity tag: Material}``: the elements of that volume (2D: surface)
+        get this material instead of ``material``. With a temperature change each of them uses
+        its own thermal expansion ``alpha``. Bodies must share their faces (one mesh) to be
+        bonded together.
     """
     lc = load_case
     mesh = lc.mesh
     ndim = lc.ndim
-    E, nu = material.E, material.nu
     if ndim == 2:
         if plane not in ("stress", "strain"):
             raise ValueError("plane must be 'stress' or 'strain'")
-        D = cl.stiffness_plane_stress(E, nu) if plane == "stress" else cl.stiffness_plane_strain(E, nu)
-        # stress at zero strain (thermal), in-plane components [xx, yy, xy]
-        sig0 = cl.complete_2d(np.zeros(3), E, nu, plane, alpha, delta_T)[1][[0, 1, 5]]
         thick = lc.thickness
     else:
         plane = None
-        D = cl.stiffness_3d(E, nu)
-        sig0 = cl.hooke_stress(np.zeros(6), E, nu, alpha, delta_T)
         thick = 1.0
-
-    b = np.zeros(ndim)
-    if body_force is not None:
-        b += _vec(body_force, ndim, "body_force")
-    if gravity is not None:
-        g = _vec(gravity, ndim, "gravity")
-        b += g * material.weight_density(1.0)      # rho [kg/m^3] * g [m/s^2] * 1e-9 -> N/mm^3
-
+    # every material of the model ([0] = the main one), then keep only those some element uses
+    # (a main material that every body replaces is not part of the model)
     blocks = mesh.domain_blocks()
+    mats = [material]
+    for m in (materials or {}).values():
+        if m not in mats:
+            mats.append(m)
+    mat_index = []
+    for blk in blocks:
+        idx = np.zeros(len(blk), dtype=np.int64)
+        for tag, m in (materials or {}).items():
+            idx[blk.entity_tags == int(tag)] = mats.index(m)
+        mat_index.append(idx)
+    in_use = sorted(set(np.concatenate(mat_index).tolist())) if mat_index and len(mats) > 1 else [0]
+    if in_use != list(range(len(mats))):
+        renumber = np.zeros(len(mats), dtype=np.int64)
+        renumber[in_use] = np.arange(len(in_use))
+        mats = [mats[i] for i in in_use]
+        mat_index = [renumber[idx] for idx in mat_index]
+    material = mats[0]
+    alphas = []
+    for i, m in enumerate(mats):
+        if i == 0 and in_use[0] == 0:
+            alphas.append(float(alpha))                 # the main material: the alpha given
+        elif delta_T and m.alpha is None:
+            raise ValueError(f"{m.name} has no thermal expansion coefficient, so a temperature "
+                             "change cannot be applied")
+        else:
+            alphas.append(float(m.alpha or 0.0) if delta_T else 0.0)
+    b_extra = np.zeros(ndim)
+    if body_force is not None:
+        b_extra += _vec(body_force, ndim, "body_force")
+    g = _vec(gravity, ndim, "gravity") if gravity is not None else None
+    Ds, sig0s, bs = [], [], []
+    for m, a in zip(mats, alphas):
+        if ndim == 2:
+            Ds.append(cl.stiffness_plane_stress(m.E, m.nu) if plane == "stress"
+                      else cl.stiffness_plane_strain(m.E, m.nu))
+            # stress at zero strain (thermal), in-plane components [xx, yy, xy]
+            sig0s.append(cl.complete_2d(np.zeros(3), m.E, m.nu, plane, a, delta_T)[1][[0, 1, 5]])
+        else:
+            Ds.append(cl.stiffness_3d(m.E, m.nu))
+            sig0s.append(cl.hooke_stress(np.zeros(6), m.E, m.nu, a, delta_T))
+        bm = b_extra.copy()
+        if g is not None:
+            if m.density is None:
+                raise ValueError(f"{m.name} has no density, so gravity cannot be applied")
+            bm += g * m.weight_density(1.0)        # rho [kg/m^3] * g [m/s^2] * 1e-9 -> N/mm^3
+        bs.append(bm)
+    Ds, sig0s, bs = np.array(Ds), np.array(sig0s), np.array(bs)
+    b = bs[0]
+
     for blk in blocks:
         if not supported(blk.etype):
             raise SolverError(f"element type {blk.name} is not supported by the solver "
                               "(use tetrahedra/hexahedra/triangles/quadrilaterals)")
-
     # ---- step through the elements: stiffness k_e and element load vectors f_e
     n_dofs = lc.n_dofs
     rows, cols, vals = [], [], []
     f_body = np.zeros(n_dofs)
-    for blk in blocks:
+    nv = Ds.shape[1]
+    for blk, midx in zip(blocks, mat_index):
         et = blk.etype
         pts, w = _rule(et)
         ndof_e = et.num_nodes * ndim
         dofs_all = (blk.connectivity[:, :, None] * ndim + np.arange(ndim)).reshape(len(blk), ndof_e)
-        for sl in _chunks(len(blk), len(w) * (D.shape[0] + ndof_e) * ndof_e):
+        for sl in _chunks(len(blk), len(w) * (nv + ndof_e) * ndof_e):
             X = mesh.nodes[blk.connectivity[sl]][:, :, :ndim]
             N, dNdx, det = _jacobian(et, X, pts)
             if np.any(det <= 0):
@@ -386,16 +502,20 @@ def solve_static(load_case: LoadCase, material: Material, *, plane: str = "stres
                                   "when importing meshes keep fix_orientation=True")
             B = _B(dNdx, ndim)
             dV = det * w * thick
-            ke = np.einsum("eqvi,vw,eqwj,eq->eij", B, D, B, dV, optimize=True)
+            mi = midx[sl]
+            if len(mats) == 1:
+                ke = np.einsum("eqvi,vw,eqwj,eq->eij", B, Ds[0], B, dV, optimize=True)
+            else:                                           # each element its own material
+                ke = np.einsum("eqvi,evw,eqwj,eq->eij", B, Ds[mi], B, dV, optimize=True)
             dofs = dofs_all[sl]
             rows.append(np.repeat(dofs, ndof_e, axis=1).ravel())
             cols.append(np.tile(dofs, (1, ndof_e)).ravel())
             vals.append(ke.ravel())
             fe = np.zeros((X.shape[0], ndof_e))
-            if b.any():                                     # f_e += integral N^T [X, Y, Z] dV
-                fe += np.einsum("qa,eq,d->ead", N, dV, b).reshape(-1, ndof_e)
-            if np.any(sig0):                                # thermal: f_e -= integral B^T sig0 dV
-                fe -= np.einsum("eqvi,v,eq->ei", B, sig0, dV)
+            if bs.any():                                    # f_e += integral N^T [X, Y, Z] dV
+                fe += np.einsum("qa,eq,ed->ead", N, dV, bs[mi]).reshape(-1, ndof_e)
+            if sig0s.any():                                 # thermal: f_e -= integral B^T sig0 dV
+                fe -= np.einsum("eqvi,ev,eq->ei", B, sig0s[mi], dV)
             if fe.any():
                 np.add.at(f_body, dofs.ravel(), fe.ravel())
     K = sp.coo_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
@@ -431,34 +551,49 @@ def solve_static(load_case: LoadCase, material: Material, *, plane: str = "stres
     # ---- recover strains (eq. 2) and stresses (eq. 4, Form A) per element
     U = u.reshape(-1, ndim)
     elements = []
-    nodal_strain = np.zeros((mesh.n_nodes, 6))
-    nodal_stress = np.zeros((mesh.n_nodes, 6))
-    weight = np.zeros(mesh.n_nodes)
-    for blk in blocks:
+    nm = len(mats)
+    # summed per material, so stresses are not averaged across a bond (they jump there)
+    m_strain = np.zeros((nm, mesh.n_nodes, 6))
+    m_stress = np.zeros((nm, mesh.n_nodes, 6))
+    weight = np.zeros((nm, mesh.n_nodes))
+    for blk, midx in zip(blocks, mat_index):
         et = blk.etype
         pts, w = _rule(et)
         X3 = mesh.nodes[blk.connectivity]
         Ue = U[blk.connectivity].reshape(len(blk), -1)
         N, dNdx, det = _jacobian(et, X3[:, :, :ndim], pts)
-        strain, stress = _strain_stress(_B(dNdx, ndim), Ue, material, plane, alpha, delta_T)
+        strain, stress = _strain_stress_by_material(_B(dNdx, ndim), Ue, midx, mats, alphas, plane, delta_T)
         dV = det * w * thick
-        elements.append(ElementResults(blk, np.einsum("qa,ead->eqd", N, X3), dV, strain, stress))
+        elements.append(ElementResults(blk, np.einsum("qa,ead->eqd", N, X3), dV, strain, stress,
+                                       midx if len(mats) > 1 else None))
         # nodal values: evaluate at each element's own nodes, average over the elements sharing a node
         nodes_ref = np.asarray(et.local_coords, dtype=float)[:, : et.dim]
         _, dNdx_n, _ = _jacobian(et, X3[:, :, :ndim], nodes_ref)
-        s_n, t_n = _strain_stress(_B(dNdx_n, ndim), Ue, material, plane, alpha, delta_T)
+        s_n, t_n = _strain_stress_by_material(_B(dNdx_n, ndim), Ue, midx, mats, alphas, plane, delta_T)
         vol = dV.sum(axis=1)[:, None] * np.ones((1, et.num_nodes))
-        np.add.at(nodal_strain, blk.connectivity.ravel(), (s_n * vol[..., None]).reshape(-1, 6))
-        np.add.at(nodal_stress, blk.connectivity.ravel(), (t_n * vol[..., None]).reshape(-1, 6))
-        np.add.at(weight, blk.connectivity.ravel(), vol.ravel())
-    used = weight > 0
-    nodal_strain[used] /= weight[used, None]
-    nodal_stress[used] /= weight[used, None]
+        mi = np.repeat(midx, et.num_nodes)
+        conn = blk.connectivity.ravel()
+        np.add.at(m_strain, (mi, conn), (s_n * vol[..., None]).reshape(-1, 6))
+        np.add.at(m_stress, (mi, conn), (t_n * vol[..., None]).reshape(-1, 6))
+        np.add.at(weight, (mi, conn), vol.ravel())
+    has = weight > 0
+    m_strain[has] /= weight[has][:, None]
+    m_stress[has] /= weight[has][:, None]
+    if nm == 1:
+        nodal_strain, nodal_stress = m_strain[0], m_stress[0]
+        m_strain = m_stress = None
+    else:
+        # one value per node: where materials meet, the side with the larger von Mises stress
+        vm = np.where(has, cl.von_mises(m_stress.reshape(-1, 6)).reshape(nm, -1), -1.0)
+        pick = np.argmax(vm, axis=0)
+        nodes = np.arange(mesh.n_nodes)
+        nodal_strain, nodal_stress = m_strain[pick, nodes], m_stress[pick, nodes]
 
     result = StaticResult(lc, material, plane, U, reactions, applied, elements, nodal_strain,
                           nodal_stress, K=K, gravity=tuple(gravity) if gravity is not None else None,
-                          body_force=b if b.any() else None, alpha=alpha, delta_T=delta_T)
-    result.checks = _equilibrium_checks(result, D, sig0, b, thick)
+                          body_force=b if b.any() else None, alpha=alpha, delta_T=delta_T,
+                          materials=mats, alphas=alphas, material_stress=m_stress, material_strain=m_strain)
+    result.checks = _equilibrium_checks(result, bs)
     return result
 
 
@@ -481,12 +616,27 @@ def _strain_stress(B, Ue, material, plane, alpha, dT):
     return cl.complete_2d(e2, material.E, material.nu, plane, alpha, dT)
 
 
+def _strain_stress_by_material(B, Ue, midx, mats, alphas, plane, dT):
+    """:func:`_strain_stress` for elements of several materials (``midx``: index per element)."""
+    if len(mats) == 1:
+        return _strain_stress(B, Ue, mats[0], plane, alphas[0], dT)
+    strain = stress = None
+    for i in np.unique(midx):
+        sel = midx == i
+        s, t = _strain_stress(B[sel], Ue[sel], mats[i], plane, alphas[i], dT)
+        if strain is None:
+            strain = np.zeros((len(midx),) + s.shape[1:])
+            stress = np.zeros((len(midx),) + t.shape[1:])
+        strain[sel], stress[sel] = s, t
+    return strain, stress
+
+
 # ---------------------------------------------------------------------------
 # checks
 # ---------------------------------------------------------------------------
 
 
-def _equilibrium_checks(res: StaticResult, D, sig0, b, thick) -> dict:
+def _equilibrium_checks(res: StaticResult, bs) -> dict:
     lc, ndim, mesh = res.load_case, res.ndim, res.mesh
     u = res.displacement.ravel()
     F = res.applied.ravel()
@@ -521,11 +671,15 @@ def _equilibrium_checks(res: StaticResult, D, sig0, b, thick) -> dict:
         size = np.linalg.norm(Xc, axis=2).max(axis=1) + 1e-300
         worst_m = max(worst_m, float((m / (scale * size)).max()))
     # (d) point-wise strong form inside the elements
-    interior = _interior_residual(res, b)
+    interior = _interior_residual(res, bs)
     # Hooke's law: Form B applied to the Form A stresses gives back the strains
     hooke = 0.0
     for er in res.elements:
-        back = cl.hooke_strain(er.stress, res.material.E, res.material.nu, res.alpha, res.delta_T)
+        idx = er.material_indices()
+        back = np.zeros_like(er.stress)
+        for i in np.unique(idx):
+            m = res.materials[i]
+            back[idx == i] = cl.hooke_strain(er.stress[idx == i], m.E, m.nu, res.alphas[i], res.delta_T)
         if res.plane == "stress":
             back[..., 2] = er.strain[..., 2]
         scale = np.abs(er.strain).max() + 1e-300
@@ -541,7 +695,8 @@ def _field_at(res: StaticResult, er: ElementResults, xi: np.ndarray, what: str) 
     X = res.mesh.nodes[conn][:, :, :ndim]
     _, dNdx, _ = _jacobian(et, X, xi[None, :])
     Ue = res.displacement[conn].reshape(len(conn), -1)
-    s, t = _strain_stress(_B(dNdx, ndim), Ue, res.material, res.plane, res.alpha, res.delta_T)
+    s, t = _strain_stress_by_material(_B(dNdx, ndim), Ue, er.material_indices(), res.materials, res.alphas,
+                                      res.plane, res.delta_T)
     return (s if what == "strain" else t)[:, 0, :]
 
 
@@ -591,7 +746,7 @@ def _physical_derivatives(res, er, xi0, grad, hess=None):
     return gx, hx
 
 
-def _interior_residual(res: StaticResult, b: np.ndarray, h: float = 1e-3) -> float:
+def _interior_residual(res: StaticResult, bs: np.ndarray, h: float = 1e-3) -> float:
     """max over elements of |div(sigma) + b| * size / max|sigma| at the element centres."""
     d = res.ndim
     smax = max(float(np.abs(er.stress).max()) for er in res.elements) + 1e-300
@@ -607,7 +762,8 @@ def _interior_residual(res: StaticResult, b: np.ndarray, h: float = 1e-3) -> flo
         gx, _ = _physical_derivatives(res, er, xi0, g)
         # stress tensor components sigma_ij from Voigt [xx, yy, zz, yz, xz, xy]
         idx = [[0, 5, 4], [5, 1, 3], [4, 3, 2]]
-        div = np.stack([sum(gx[:, idx[i][j], j] for j in range(d)) for i in range(d)], axis=1) + b
+        div = np.stack([sum(gx[:, idx[i][j], j] for j in range(d)) for i in range(d)], axis=1) \
+            + np.asarray(bs)[er.material_indices()]
         size = er.volume ** (1.0 / d)
         worst = max(worst, float((np.linalg.norm(div, axis=1) * size / smax).max()))
     return worst

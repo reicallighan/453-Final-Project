@@ -39,6 +39,7 @@ from dataclasses import dataclass
 __all__ = [
     "Material",
     "MATERIAL_LIBRARY",
+    "MATERIAL_CATEGORIES",
     "STRESS_UNITS",
     "get_material",
     "list_materials",
@@ -185,6 +186,7 @@ _LIBRARY_DATA = [
     ("Steel AISI 4140",               205_000, 0.29,  417, "annealed",                7850, 12.3e-6),
     ("Stainless Steel 304",           193_000, 0.29,  215, "annealed",                8000, 17.3e-6),
     ("Aluminum 6061-T6",               68_900, 0.33,  276, "T6 temper",               2700, 23.6e-6),
+    ("Aluminum 6063-T6",               68_900, 0.33,  214, "T6 temper (extrusions)",  2700, 23.4e-6),
     ("Aluminum 7075-T6",               71_700, 0.33,  503, "T6 temper",               2810, 23.6e-6),
     ("Aluminum 2024-T3",               73_100, 0.33,  345, "T3 temper",               2780, 23.2e-6),
     ("Titanium Ti-6Al-4V",            113_800, 0.342, 880, "Grade 5, annealed",       4430,  8.6e-6),
@@ -196,6 +198,15 @@ _LIBRARY_DATA = [
 MATERIAL_LIBRARY: dict[str, Material] = {
     name: Material(name, E=E, nu=nu, yield_strength=sy, description=cond, density=rho, alpha=a)
     for name, E, nu, sy, cond, rho, a in _LIBRARY_DATA
+}
+
+
+#: The category of each built-in material, named as in SolidWorks' material library.
+MATERIAL_CATEGORIES: dict[str, str] = {
+    name: ("Aluminium Alloys" if name.startswith("Aluminum") else
+           "Titanium Alloys" if name.startswith("Titanium") else
+           "Copper Alloys" if name.startswith(("Copper", "Brass")) else "Steel")
+    for name in MATERIAL_LIBRARY
 }
 
 

@@ -116,11 +116,11 @@ def test_material_dialog_assigns(window, app):
 
     window.project.new_shape("box")
     dlg = MaterialLibraryDialog(window.project, window)
-    dlg.table.selectRow(4)
+    assert dlg.select("Aluminum 6061-T6")
     dlg._assign()
     assert window.project.material.name == "Aluminum 6061-T6"
     dlg.units.setCurrentText("GPa")
-    assert dlg.table.item(4, 1).text() == "68.9"
+    assert dlg.table.item(0, 1).text() == "68.9"            # elastic modulus
     dlg.close()
 
 
@@ -912,3 +912,193 @@ def test_dialogs_fit_their_content(window, app):
         for c in range(t.columnCount() - 1):                  # the last column stretches
             assert t.columnWidth(c) >= t.sizeHintForColumn(c) + 12, (type(d).__name__, c)
         d.close()
+
+
+def test_load_dialog_units(window, app):
+    p = window.project
+    p.new_shape("box", length=100, width=40, height=20)
+    window._after_model_loaded()
+    end = [e.tag for e in p.entities(2) if abs(e.centroid[0] - 100) < 1e-6]
+    window.add_load()
+    dlg = window._open_dialog
+    assert dlg.magnitude_unit.currentText() == "N" and dlg.magnitude_unit.findText("kN") >= 0
+    dlg.magnitude.setValue(2500)
+    dlg.magnitude_unit.setCurrentText("kN")                  # converts: the load stays 2500 N
+    assert dlg.magnitude.value() == pytest.approx(2.5) and dlg.magnitude.suffix() == " kN"
+    dlg.magnitude.setValue(4)                                # 4 kN
+    dlg.picker.set_checked(2, end)
+    dlg._submit()
+    app.processEvents()
+    ld = p.loads[-1]
+    assert ld.magnitude == pytest.approx(4000) and ld.display_unit == "kN"
+    assert "4 kN" in ld.describe()
+
+    window.add_load(ld)                                      # editing shows it in kN again
+    dlg = window._open_dialog
+    assert dlg.magnitude_unit.currentText() == "kN" and dlg.magnitude.value() == pytest.approx(4)
+    dlg.kind.setCurrentIndex(dlg.kind.findData("pressure"))  # another quantity: its own units
+    assert dlg.magnitude_unit.currentText() == "MPa" and dlg.magnitude_unit.findText("psi") >= 0
+    dlg.magnitude_unit.setCurrentText("kPa")
+    dlg.magnitude.setValue(250)
+    dlg._submit()
+    app.processEvents()
+    ld = p.loads[-1]
+    assert ld.kind == "pressure" and ld.magnitude == pytest.approx(0.25) and ld.display_unit == "kPa"
+
+
+def test_yield_strength_on_the_legend(window, app):
+    from fea.gui.dialogs import GraphDialog
+
+    p = window.project
+    p.new_shape("box", length=100, width=40, height=20)
+    window._after_model_loaded()
+    faces = {e.tag: e.centroid for e in p.entities(2)}
+    p.add_fixture(2, [t for t, c in faces.items() if abs(c[0]) < 1e-6])
+    p.add_load("force", 2, [t for t, c in faces.items() if abs(c[0] - 100) < 1e-6], 8000, (0, 0, -1))
+    p.set_material(get_material("A36"))                     # yield strength 250 MPa
+    p.generate_mesh(MeshSettings(size=8.0))
+    p.solve()
+    window._show_new_result(p.result)
+    window.field_combo.setCurrentText("von Mises stress")
+    for _ in range(5):
+        app.processEvents()
+    v = window.viewer
+    marker = v.yield_marker
+    assert marker["value"] == 250 and marker["exceeded"] and marker["on_bar"]
+    assert marker["max"] > 250 and "exceeds the yield strength" in marker["text"]
+    x0, y, x1 = v.yield_line_points()                       # across the colour bar, at 250 MPa
+    bar = v.plotter.scalar_bars["von Mises stress (MPa)"]
+    rect = [0, 0, 0, 0]
+    bar.GetScalarBarRect(rect, v.plotter.renderer)
+    lo, hi = float(p.result.von_mises.min()), float(p.result.von_mises.max())
+    assert x0 < rect[0] and x1 > rect[0] + rect[2]
+    assert y == pytest.approx(rect[1] + (250 - lo) / (hi - lo) * rect[3], abs=1.0)
+
+    graph = GraphDialog(p.result, window)
+    graph.quantity.setCurrentText("von Mises stress")
+    assert graph.yield_state["exceeded"] and graph.yield_state["drawn"]
+    labels = [t.get_text() for t in graph.figure.axes[0].get_legend().get_texts()]
+    assert any(t.startswith("Yield strength 250 MPa: exceeded") for t in labels)
+    graph.quantity.setCurrentText("Displacement Z")          # not a stress: no yield line
+    assert graph.yield_state is None
+    graph.close()
+
+    window.field_combo.setCurrentText("Stress XX")           # components are not compared with yield
+    app.processEvents()
+    assert v.yield_marker is None and v.yield_line_points() is None
+
+    p.loads[0] = p.make_load("force", 2, p.loads[0].tags, 1000, (0, 0, -1))
+    p._changed()
+    p.solve()
+    window._show_new_result(p.result)
+    window.field_combo.setCurrentText("von Mises stress")
+    app.processEvents()
+    marker = v.yield_marker
+    assert not marker["exceeded"] and not marker["on_bar"] and v.yield_line_points() is None
+    assert "factor of safety" in marker["text"]
+
+
+# ---------------------------------------------------------------------------- several materials
+def _two_materials(window, force=100e3, bend=False):
+    """Bonded blocks: soft (yield 100) then stiff (yield 250), pulled with 125 MPa, or (bend)
+    a cantilever fixed at x = 0 with a downward end load."""
+    from fea.materials import Material
+
+    p = window.project
+    p.new_shape("bonded_blocks", length1=50, length2=50, width=40, height=20)
+    window._after_model_loaded()
+    if bend:
+        p.add_fixture(2, [e.tag for e in p.entities(2) if abs(e.centroid[0]) < 1e-6])
+    else:
+        for axis in range(3):
+            p.add_fixture(2, [e.tag for e in p.entities(2) if abs(e.centroid[axis]) < 1e-6], kind="roller")
+    p.add_load("force", 2, [e.tag for e in p.entities(2) if abs(e.centroid[0] - 100) < 1e-6], force,
+               (0, 0, -1) if bend else (1, 0, 0))
+    soft = Material("Soft alloy", E=70e3, nu=0.0, yield_strength=100)
+    stiff = Material("Stiff alloy", E=210e3, nu=0.0, yield_strength=250)
+    p.set_material(soft)
+    p.custom_materials.append(stiff)
+    return p, soft, stiff
+
+
+def test_material_of_bodies_dialog_and_sidebar(window, app, monkeypatch):
+    import fea.gui.main_window as mw
+
+    p, soft, stiff = _two_materials(window)
+    right = max(p.bodies(), key=lambda b: b.centroid[0]).tag
+    window.add_body_material(material=stiff)
+    dlg = window._open_dialog
+    assert isinstance(dlg, mw.MaterialAssignmentDialog) and dlg.material.currentData() is stiff
+    end = [e.tag for e in p.entities(2) if abs(e.centroid[0] - 100) < 1e-6]
+    window.viewer.set_selection(2, end, emit=True)         # a click on the end face picks its block
+    app.processEvents()
+    assert dlg.picker.checked() == (3, [right])
+    assert window.viewer.mode == 2                          # the view still picks faces
+    dlg._submit()
+    app.processEvents()
+    (ma,) = p.material_assignments
+    assert ma.material is stiff and ma.tags == (right,)
+    items = [window.tree.topLevelItem(i) for i in range(window.tree.topLevelItemCount())]
+    mat = next(it for it in items if it.text(0) == "Material")
+    kids = [mat.child(i) for i in range(mat.childCount())]
+    body_item = next(k for k in kids if k.data(0, mw.ROLE_ITEM)[0] == "bodymat")
+    assert "Stiff alloy" in body_item.text(0)
+    window.tree.setCurrentItem(body_item)                   # highlights the block's faces
+    window._tree_double_click(body_item, 0)                 # edit
+    assert isinstance(window._open_dialog, mw.MaterialAssignmentDialog) and window._open_dialog.old is ma
+    window._close_item_dialog()
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", lambda *a, **k: QtWidgets.QMessageBox.Yes)
+    window.remove_item(ma)
+    assert p.material_assignments == []
+    window.undo()
+    assert [m.material for m in p.material_assignments] == [stiff]
+
+
+def test_two_yield_lines_and_factor_of_safety_line(window, app):
+    # bending: about 116 MPa at the root of the soft block, 56 MPa in the stiff one
+    p, soft, stiff = _two_materials(window, force=3000, bend=True)
+    p.assign_material([max(p.bodies(), key=lambda b: b.centroid[0]).tag], stiff)
+    p.generate_mesh(MeshSettings(size=10.0, order=2))
+    p.solve()
+    window._show_new_result(p.result)
+    window.field_combo.setCurrentText("von Mises stress")
+    for _ in range(5):
+        app.processEvents()
+    v = window.viewer
+    marker = v.yield_marker
+    assert [value for value, _ in marker["lines"]] == [100, 250]
+    assert marker["exceeded"] and "Soft alloy" in marker["text"]
+    assert marker["shown"] == [100]                         # 250 is above the stress range
+    vm_max = float(p.result.von_mises.max())
+    assert 100 < vm_max < 250
+    assert [round(x[0]) for x in v.limit_line_points()] == [100]
+
+    window.field_combo.setCurrentText("Factor of safety")
+    for _ in range(5):
+        app.processEvents()
+    marker = v.yield_marker
+    assert marker["lines"] == [(1.0, "FoS 1 (yield)")] and marker["exceeded"]
+    assert marker["min"] == pytest.approx(100 / vm_max, rel=1e-6) and "< 1" in marker["text"]
+    assert [x[0] for x in v.limit_line_points()] == [1.0]
+
+
+def test_export_results_and_show_the_math(window, app, monkeypatch, tmp_path):
+    import fea.gui.main_window as mw
+
+    p = _solved_box(window, size=20.0)
+    csv = window.export_results(str(tmp_path / "r.csv"))
+    assert csv and (tmp_path / "r.csv").read_text(encoding="utf-8-sig").startswith("node,x (mm)")
+    from fea.gui import units
+
+    units.set_system("US")
+    try:
+        assert window.export_results(str(tmp_path / "r.vtu"))
+        text = (tmp_path / "r.vtu").read_text(encoding="utf-8")
+        assert 'Name="Displacement (in)"' in text and "von Mises stress (psi)" in text
+    finally:
+        units.set_system("SI")
+    shown = []
+    monkeypatch.setattr(mw.MathDialog, "exec", lambda self: shown.append(self.view.toPlainText()) or 0)
+    window.show_math()
+    assert shown and "k" in shown[0] and p.result.material.name in shown[0]
+    assert window.act_math.isEnabled() and window.act_export.isEnabled()

@@ -179,6 +179,9 @@ class ModelViewer(QtWidgets.QWidget):
         self._anim_timer.setInterval(40)
         self._anim_timer.timeout.connect(self._anim_step)
         self._minmax_actors: list = []
+        self.yield_marker: dict | None = None     # yield strength shown on the colour bar (see _show_yield)
+        self._yield_line = None
+        self._yield_observer = None
         self.selection: tuple[int, list[int]] = (2, [])
         self._actors: dict[int, object] = {}
         self._datasets: dict[int, pv.PolyData] = {}
@@ -259,8 +262,16 @@ class ModelViewer(QtWidgets.QWidget):
     def _clear_result_decorations(self) -> None:
         # add_point_labels(name="minmax") registers "minmax-labels" and "minmax-points"
         for name in ("deform", "hint", "minmax-labels", "minmax-points", "minmax_text", "pick_marker",
-                     "probes-labels", "probes-points", "section_text"):
+                     "probes-labels", "probes-points", "section_text", "yield_line", "yield_note"):
             self.plotter.remove_actor(name)
+        if self._yield_line is not None:
+            for k in range(1, len(self._yield_line[0])):
+                self.plotter.remove_actor(f"yield_line{k}")
+        if self._yield_observer is not None:
+            self.plotter.renderer.RemoveObserver(self._yield_observer)
+            self._yield_observer = None
+        self._yield_line = None
+        self.yield_marker = None
         for actor in self._minmax_actors:
             self.plotter.remove_actor(actor)
         self._minmax_actors = []
@@ -604,6 +615,9 @@ class ModelViewer(QtWidgets.QWidget):
         self._result_field = field
         cmap, clim = result_style(field, values, colors)
         title = f"{field}" + (f" ({unit})" if unit else "")
+        limits = self._limits(result, field, values)
+        on_bar = [(v, label) for v, label in (limits["lines"] if limits else [])
+                  if clim[0] <= v <= clim[1]]
         shown = pv.PolyData(pts, faces=cells)
         probe_nodes = None
         if section is not None and mesh.dim == 3:
@@ -633,6 +647,7 @@ class ModelViewer(QtWidgets.QWidget):
                               nan_color="#bbbbbb", interpolate_before_map=True,
                               # flat 2D: no shading, so colours match the scale bar exactly
                               lighting=mesh.dim == 3, ambient=0.35 if mesh.dim == 3 else 0.0,
+                              annotations=dict(on_bar) if on_bar else None,
                               scalar_bar_args=dict(title=title, color="#30343b", vertical=True,
                                                    position_x=0.86, position_y=0.12, height=0.7, width=0.05,
                                                    fmt="%.3g", n_labels=6, title_font_size=12,
@@ -643,6 +658,8 @@ class ModelViewer(QtWidgets.QWidget):
                 non_manifold_edges=False, feature_angle=30)
             self.plotter.add_mesh(outline, color="#9aa0a8", line_width=1.0, name="undeformed",
                                   reset_camera=False)
+        if limits is not None:
+            self._show_limits(limits, clim, title, on_bar)
         surface_nodes = np.unique(np.concatenate([b.connectivity.ravel() for b in blocks]))
         if probe_nodes is None:
             probe_nodes = surface_nodes
@@ -668,6 +685,141 @@ class ModelViewer(QtWidgets.QWidget):
             self.reset_view()
         self.plotter.render()
         return scale
+
+    # ------------------------------------------------------------------ yield strength / FoS = 1
+    YIELD_FIELDS = ("von Mises stress", "Tresca stress")
+
+    @staticmethod
+    def _limits(result, field: str, values) -> dict | None:
+        """Where yielding starts on the colour bar of ``field`` (display units), and a note.
+
+        von Mises / Tresca stress: the yield strength of each material (one line per value).
+        Factor of safety: 1. Returns None for other fields.
+        """
+        finite = values[np.isfinite(values)]
+        if field == "Factor of safety":
+            low = float(finite.min()) if finite.size else math.inf
+            yields = low < 1.0
+            text = (f"Min factor of safety {low:.3g} < 1: the part yields" if yields
+                    else f"Min factor of safety {low:.3g}: no yielding")
+            return {"lines": [(1.0, "FoS 1 (yield)")], "exceeded": yields, "text": text, "value": 1.0,
+                    "min": low, "max": float(finite.max()) if finite.size else 0.0}
+        if field not in ModelViewer.YIELD_FIELDS:
+            return None
+        mats = list(getattr(result, "materials", None) or [getattr(result, "material", None)])
+        if not mats or mats[0] is None or not all(getattr(m, "yield_strength", None) for m in mats):
+            return None
+        regions = result.region_nodes() if hasattr(result, "region_nodes") else [np.arange(len(values))]
+        u = f" {units.unit('stress')}"
+        rows = []                                  # (ratio, max stress, yield, material)
+        for i, (m, nodes) in enumerate(zip(mats, regions)):
+            own = values if len(mats) == 1 else units.to_display(result.material_field(field, i), "stress")
+            v = own[nodes] if len(nodes) else np.zeros(0)          # (each material's own side of a bond)
+            v = v[np.isfinite(v)]
+            if not v.size:
+                continue
+            sy = float(units.to_display(m.yield_strength, "stress"))
+            rows.append((float(v.max()) / sy, float(v.max()), sy, m))
+        if not rows:
+            return None
+        # labelled by value only: names are long and the bar is narrow (the note names the material)
+        lines = {sy: f"Yield {sy:.3g}" for _, _, sy, _ in rows}
+        ratio, vmax, sy, m = max(rows, key=lambda r: r[0])
+        exceeded = ratio > 1.0
+        if len(rows) == 1:
+            text = (f"Max {vmax:.4g}{u} exceeds the yield strength {sy:.4g}{u}" if exceeded else
+                    f"Below the yield strength {sy:.4g}{u}" + (f" (factor of safety {1 / ratio:.3g})"
+                                                               if ratio > 0 else ""))
+        else:
+            text = (f"Max {vmax:.4g}{u} in {m.name} exceeds its yield strength {sy:.4g}{u}" if exceeded else
+                    "Below the yield strength of every material"
+                    + (f" (factor of safety {1 / ratio:.3g}, {m.name})" if ratio > 0 else ""))
+        return {"lines": sorted(lines.items()), "exceeded": exceeded, "text": text, "value": sy,
+                "max": float(finite.max()) if finite.size else 0.0}
+
+    def _show_limits(self, limits: dict, clim, title: str, on_bar) -> None:
+        """Lines across the colour bar where yielding starts (SolidWorks style) and a note
+        below it. A yield line is only on the bar when the stress range reaches it, i.e. when
+        that material yields somewhere."""
+        color = "#c62828" if limits["exceeded"] else "#30343b"
+        note = self.plotter.add_text(limits["text"], position=(0.985, 0.065), viewport=True, font_size=9,
+                                     color=color, name="yield_note")
+        note.GetTextProperty().SetJustificationToRight()
+        self.yield_marker = dict(limits, on_bar=bool(on_bar), shown=[v for v, _ in on_bar])
+        if not on_bar:
+            return
+        from vtkmodules.vtkCommonCore import vtkPoints
+        from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+        from vtkmodules.vtkRenderingCore import vtkActor2D, vtkCoordinate, vtkPolyDataMapper2D
+
+        lines = []
+        for k, (value, _label) in enumerate(on_bar):
+            points = vtkPoints()
+            points.SetNumberOfPoints(2)
+            cells = vtkCellArray()
+            cells.InsertNextCell(2, [0, 1])
+            poly = vtkPolyData()
+            poly.SetPoints(points)
+            poly.SetLines(cells)
+            coord = vtkCoordinate()
+            coord.SetCoordinateSystemToDisplay()
+            mapper = vtkPolyDataMapper2D()
+            mapper.SetInputData(poly)
+            mapper.SetTransformCoordinate(coord)
+            line = vtkActor2D()
+            line.SetMapper(mapper)
+            line.GetProperty().SetColor(0.07, 0.07, 0.07)
+            line.GetProperty().SetLineWidth(3)
+            line.SetVisibility(False)                 # until the bar's place on screen is known
+            self.plotter.add_actor(line, name="yield_line" if k == 0 else f"yield_line{k}", reset_camera=False)
+            lines.append((line, points, poly, float(value)))
+        self._yield_line = (lines, title, float(clim[0]), float(clim[1]))
+        self._yield_observer = self.plotter.renderer.AddObserver("EndEvent", self._place_yield_line)
+
+    def limit_line_points(self) -> list[tuple[float, float, float, float]]:
+        """(value, x0, y, x1) in display coordinates of each line on the colour bar."""
+        if self._yield_line is None:
+            return []
+        out = []
+        for line, pts, _, value in self._yield_line[0]:
+            if line.GetVisibility():
+                (x0, y, _), (x1, _, _) = pts.GetPoint(0), pts.GetPoint(1)
+                out.append((value, x0, y, x1))
+        return out
+
+    def yield_line_points(self):
+        """Display coordinates (x0, y, x1) of the (first) line on the colour bar, or None."""
+        pts = self.limit_line_points()
+        return pts[0][1:] if pts else None
+
+    def _place_yield_line(self, *_args) -> None:
+        """After each render: put the lines across the colour bar at their values (the bar
+        moves and resizes with the window, and its place is only known once it is drawn)."""
+        if self._yield_line is None:
+            return
+        lines, title, lo, hi = self._yield_line
+        bars = self.plotter.scalar_bars
+        if title not in bars:
+            return
+        rect = [0, 0, 0, 0]
+        bars[title].GetScalarBarRect(rect, self.plotter.renderer)
+        x, y, w, h = rect
+        if w <= 0 or h <= 0:
+            return
+        moved = False
+        for line, points, poly, value in lines:
+            yv = y + (value - lo) / (hi - lo) * h if hi > lo else y + h
+            new = ((x - 5, yv, 0.0), (x + w + 5, yv, 0.0))
+            if line.GetVisibility() and points.GetPoint(0) == new[0] and points.GetPoint(1) == new[1]:
+                continue
+            points.SetPoint(0, *new[0])
+            points.SetPoint(1, *new[1])
+            points.Modified()
+            poly.Modified()
+            line.SetVisibility(True)
+            moved = True
+        if moved:
+            QtCore.QTimer.singleShot(0, self.plotter.render)     # draw them in their new place
 
     # ------------------------------------------------------------------ animation
     ANIMATION_PERIOD = 2.0           # seconds for undeformed -> deformed -> undeformed
