@@ -1,5 +1,5 @@
 """Dialogs: fixtures, loads, split lines, mesh controls, material library, mesh settings, new shape,
-2D settings, solve options, convergence and result graphs.
+2D settings, solve options, convergence, result graphs, materials of bodies and "show the math".
 
 Numbers are typed and shown in the display units (:mod:`fea.gui.units`); the dialogs hand mm,
 N and MPa to the project.
@@ -16,7 +16,8 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..materials import MATERIAL_LIBRARY, STRESS_UNITS, Material
 from . import units
-from .project import DIM_NAMES, SHAPES, Fixture, Load, MeshControl, MeshSettings, Project, SplitLine
+from .project import (DIM_NAMES, SHAPES, Fixture, Load, MaterialAssignment, MeshControl, MeshSettings,
+                      Project, SplitLine)
 
 _HELP_STYLE = "color: #5a5f66;"
 
@@ -230,7 +231,8 @@ class _ItemDialog(QtWidgets.QDialog):
         layout.addWidget(self.help_label)
         layout.addWidget(self.error)
         layout.addWidget(self.buttons)
-        picker.changed.connect(lambda: self.previewChanged.emit(picker.checked()))
+        # (a picker may show something else than its list in the view: BodyPicker.preview)
+        picker.changed.connect(lambda: self.previewChanged.emit(getattr(picker, "preview", picker.checked)()))
         self.resize(420, 560)
 
     def event(self, e: QtCore.QEvent) -> bool:
@@ -785,6 +787,91 @@ class MeshControlDialog(_ItemDialog):
         return self.project.make_mesh_control(checked[0], checked[1], self.size.model_value(), name), self.old
 
 
+class BodyPicker(EntityPicker):
+    """Pick bodies (3D: volumes, 2D: faces). In 3D a click on a face, edge or point in the view
+    selects the body it belongs to."""
+
+    def __init__(self, project: Project, parent=None) -> None:
+        super().__init__(project, [project.model_dim], parent)
+        self.groups_combo.setVisible(any(g[1] == project.model_dim for g in project.named_groups()))
+
+    def on_view_selection(self, dim: int, tags: list) -> None:
+        if not self.sync.isChecked():
+            return
+        d = self.project.model_dim
+        self.set_checked(d, tags if dim == d else self.project.bodies_of(dim, tags))
+
+    def preview(self):
+        """What to highlight in the view: the bodies' faces in 3D, the faces themselves in 2D."""
+        checked = self.checked()
+        if not checked or not checked[1]:
+            return None
+        d, tags = checked
+        return (d - 1, self.project.body_faces(tags)) if d == 3 else (d, tags)
+
+
+class MaterialAssignmentDialog(_ItemDialog):
+    """Give some bodies their own material (the other bodies keep the model's main material)."""
+
+    def __init__(self, project: Project, assignment: MaterialAssignment | None = None, selection=None,
+                 material: Material | None = None, parent=None) -> None:
+        super().__init__(project, "Edit body material" if assignment else "Material of bodies", parent)
+        self.old = assignment
+        self.name = QtWidgets.QLineEdit(assignment.name if assignment else "")
+        self.name.setPlaceholderText("automatic")
+        self.material = QtWidgets.QComboBox()
+        self.material.setMinimumWidth(240)
+        new = QtWidgets.QPushButton("New...")
+        new.setToolTip("Define a custom material")
+        new.clicked.connect(self._new_material)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.material, 1)
+        row.addWidget(new)
+        self.form.addRow("Name", self.name)
+        self.form.addRow("Material", row)
+        self._fill_materials(assignment.material if assignment else material)
+        self.picker = BodyPicker(project)
+        if assignment:
+            self.picker.set_checked(assignment.dim, assignment.tags)
+        elif selection:
+            self.picker.on_view_selection(*selection)
+        body = "volume" if project.model_dim == 3 else "face"
+        self._finish_layout(self.picker, f"Click a {body} of the body in the 3D view (Ctrl+click for several) "
+                                         "or tick the bodies in the list.")
+        main = project.material.name if project.material else "none yet"
+        self.layout().insertWidget(1, _help(
+            f"The other bodies keep the model's material ({main}). Bodies that touch are bonded: they "
+            "share the nodes on the faces between them. New shape > Two bonded blocks / strips makes a "
+            "test model; a STEP file with several solids works too."))
+
+    def _fill_materials(self, current: Material | None) -> None:
+        self.material.clear()
+        mats = list(MATERIAL_LIBRARY.values()) + list(self.project.custom_materials)
+        if current is not None and current not in mats:
+            mats.append(current)
+        for m in mats:
+            self.material.addItem(f"{m.name}  (E {units.fmt(m.E, 'stress', 4)}, "
+                                  f"Sy {units.fmt(m.yield_strength, 'stress', 4)})", m)
+        if current is not None:
+            self.material.setCurrentIndex(mats.index(current))
+        elif self.project.material in mats and len(mats) > 1:
+            # suggest a material other than the main one
+            self.material.setCurrentIndex(1 if mats.index(self.project.material) == 0 else 0)
+
+    def _new_material(self) -> None:
+        dlg = CustomMaterialDialog(self)
+        if dlg.exec() and dlg.material is not None:
+            self.project.custom_materials.append(dlg.material)
+            self._fill_materials(dlg.material)
+
+    def _build(self):
+        checked = self.picker.checked()
+        if not checked or not checked[1]:
+            raise ValueError("Select at least one body: click it in the 3D view or tick it in the list.")
+        name = self.name.text().strip() or (self.old.name if self.old else None)
+        return self.project.make_material_assignment(checked[1], self.material.currentData(), name), self.old
+
+
 # ---------------------------------------------------------------------------
 # Material library
 # ---------------------------------------------------------------------------
@@ -888,14 +975,21 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
         self.new_btn = QtWidgets.QPushButton("New custom material...")
         self.assign_btn = QtWidgets.QPushButton("Assign to model")
         self.assign_btn.setDefault(True)
+        self.bodies_btn = QtWidgets.QPushButton("Assign to bodies...")
+        self.bodies_btn.setToolTip("Use the selected material for some bodies only (a part made of several "
+                                   "bonded pieces)")
+        self.bodies_btn.setEnabled(project.has_model)
+        self.for_bodies: Material | None = None
         close = QtWidgets.QPushButton("Close")
         buttons.addWidget(self.new_btn)
         buttons.addStretch(1)
+        buttons.addWidget(self.bodies_btn)
         buttons.addWidget(self.assign_btn)
         buttons.addWidget(close)
         layout.addLayout(buttons)
         self.new_btn.clicked.connect(self._new)
         self.assign_btn.clicked.connect(self._assign)
+        self.bodies_btn.clicked.connect(self._assign_bodies)
         close.clicked.connect(self.accept)
         self.units.currentTextChanged.connect(self._fill)
         self.resize(820, 460)
@@ -943,6 +1037,14 @@ class MaterialLibraryDialog(QtWidgets.QDialog):
             self.project.custom_materials.append(dlg.material)
             self._fill()
             self.table.selectRow(self.table.rowCount() - 1)
+
+    def _assign_bodies(self) -> None:
+        row = self.table.currentRow()
+        if row < 0:
+            QtWidgets.QMessageBox.information(self, "Material library", "Select a material first.")
+            return
+        self.for_bodies = self.materials()[row]
+        self.accept()
 
     def _assign(self, *_args) -> None:
         row = self.table.currentRow()
@@ -1244,6 +1346,85 @@ class ReportDialog(QtWidgets.QDialog):
         self.resize(820, 420)
 
 
+class MathDialog(QtWidgets.QDialog):
+    """Show the math: D, one element's B and k_e, K, F, the reduced system, u, strain, stress and
+    the reactions of the solved model, with its own numbers (see :mod:`fea.explain`)."""
+
+    def __init__(self, result, parent=None) -> None:
+        super().__init__(parent)
+        from .. import explain
+
+        self._explain = explain
+        self.result = result
+        self.setWindowTitle("Show the math")
+        layout = QtWidgets.QVBoxLayout(self)
+        top = QtWidgets.QHBoxLayout()
+        self.block = QtWidgets.QComboBox()
+        for name, n in explain.element_count(result):
+            self.block.addItem(f"{name} ({n})", n)
+        self.element = QtWidgets.QSpinBox()
+        self.element.setMinimum(1)
+        self.element.setToolTip("Element number within the chosen type")
+        top.addWidget(QtWidgets.QLabel("Element type"))
+        top.addWidget(self.block)
+        top.addWidget(QtWidgets.QLabel("Element"))
+        top.addWidget(self.element)
+        top.addStretch(1)
+        layout.addLayout(top)
+        n = result.load_case.n_dofs
+        layout.addWidget(_help(
+            f"The steps of the solve with this model's numbers, in the solver's units (mm, N, MPa). "
+            f"Whole matrices are printed up to {explain.MAX_SIZE} rows; this model has {n} unknowns"
+            + (". " if n <= explain.MAX_SIZE else " - mesh a 2D shape coarsely with linear elements to see all "
+               "of K. ")
+            + "Pick an element to see its B, kₑ, strains and stresses."))
+        self.view = QtWidgets.QTextBrowser()
+        self.view.setOpenExternalLinks(False)
+        layout.addWidget(self.view, 1)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        copy = buttons.addButton("Copy", QtWidgets.QDialogButtonBox.ActionRole)
+        copy.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(self.view.toPlainText()))
+        self.save_btn = buttons.addButton("Save HTML...", QtWidgets.QDialogButtonBox.ActionRole)
+        self.save_btn.clicked.connect(lambda: self.save())
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.block.currentIndexChanged.connect(self._block_changed)
+        self.element.valueChanged.connect(lambda _v: self._show())
+        self.resize(900, 700)
+        self._block_changed()
+
+    def _block_changed(self, *_args) -> None:
+        self.element.blockSignals(True)
+        self.element.setMaximum(max(1, int(self.block.currentData() or 1)))
+        self.element.setValue(1)
+        self.element.blockSignals(False)
+        self._show()
+
+    def html(self) -> str:
+        return self._explain.explain_html(self.result, block=max(0, self.block.currentIndex()),
+                                          element=self.element.value() - 1)
+
+    def _show(self) -> None:
+        try:
+            page = self.html()
+        except Exception as exc:          # e.g. an element type the page cannot explain
+            page = f"<p style='color:#c0392b'>Cannot show this element: {exc}</p>"
+        bar = self.view.verticalScrollBar().value()
+        self.view.setHtml(page)
+        self.view.verticalScrollBar().setValue(bar)
+
+    def save(self, path: str | None = None) -> str | None:
+        if not path:
+            path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save the math", "fea math.html",
+                                                            "Web page (*.html)")
+            if not path:
+                return None
+        from pathlib import Path
+
+        Path(path).write_text(self.html(), encoding="utf-8")
+        return str(path)
+
+
 class ConvergenceDialog(QtWidgets.QDialog):
     """Settings for the automatic mesh convergence study."""
 
@@ -1503,31 +1684,55 @@ class GraphDialog(QtWidgets.QDialog):
         self.note.setText(f"Each point is one of {self.slices.value()} slices along {axis}; the value is the "
                           f"{self.stat.currentText().lower()} of the nodes in that slice.")
 
+    #: one colour and dash per material (in the order of result.materials), never cycled past 4
+    _YIELD_STYLES = [("#c62828", "--"), ("#6a1b9a", "-."), ("#ef6c00", ":"), ("#00695c", (0, (5, 2, 1, 2)))]
+
     def _draw_yield(self, ax, q: str, val: np.ndarray, unit: str) -> dict | None:
-        """Yield strength as a dashed line with a legend entry, for von Mises and Tresca stress.
+        """Yield strength as a dashed line with a legend entry, for von Mises and Tresca stress;
+        a model of several materials gets a line per material, each compared with the highest
+        stress inside that material.
 
         A yield strength far above the curve would squash it, so then only the legend says it.
         """
-        sy = getattr(getattr(self.result, "material", None), "yield_strength", None)
-        if q not in ("von Mises stress", "Tresca stress") or not sy or not val.size:
+        r = self.result
+        mats = list(getattr(r, "materials", None) or [getattr(r, "material", None)])
+        if q not in ("von Mises stress", "Tresca stress") or not val.size or not all(
+                getattr(m, "yield_strength", None) for m in mats):
             return None
-        sy = float(units.to_display(sy, "stress"))
-        vmax = float(np.max(val))
-        exceeded = vmax > sy
         u = f" {unit}" if unit else ""
-        if exceeded:
-            label = f"Yield strength {sy:.4g}{u}: exceeded (max {vmax:.4g}{u})"
+        top = max(float(np.max(val)), 0.0)
+        if len(mats) == 1:
+            groups = [(mats[0], float(np.max(val)), "Yield strength")]
         else:
-            label = f"Yield strength {sy:.4g}{u}: not reached" + (f" (factor of safety {sy / vmax:.3g})"
-                                                                  if vmax > 0 else "")
-        drawn = sy <= 1.5 * max(vmax, 0.0)
-        style = dict(color="#c62828", linestyle="--", linewidth=1.5, label=label)
-        if drawn:
-            ax.axhline(sy, **style)
-        else:
-            ax.plot([], [], **style)                      # legend entry only
+            field = units.to_display(np.asarray(r.field(q), dtype=float), "stress")
+            groups = []
+            for m, nodes in zip(mats, r.region_nodes()):
+                groups.append((m, float(np.max(field[nodes])) if len(nodes) else 0.0,
+                               f"Yield {m.name}"))
+            top = max([top] + [g[1] for g in groups])
+        lines = []
+        for k, (m, vmax, name) in enumerate(groups):
+            sy = float(units.to_display(m.yield_strength, "stress"))
+            exceeded = vmax > sy
+            if exceeded:
+                label = f"{name} {sy:.4g}{u}: exceeded (max {vmax:.4g}{u})"
+            else:
+                label = f"{name} {sy:.4g}{u}: not reached" + (f" (factor of safety {sy / vmax:.3g})"
+                                                              if vmax > 0 else "")
+            drawn = sy <= 1.5 * top
+            color, dash = self._YIELD_STYLES[min(k, len(self._YIELD_STYLES) - 1)]
+            style = dict(color=color, linestyle=dash, linewidth=1.5, label=label)
+            if drawn:
+                ax.axhline(sy, **style)
+            else:
+                ax.plot([], [], **style)                  # legend entry only
+            lines.append({"value": sy, "max": vmax, "exceeded": exceeded, "drawn": drawn, "label": label,
+                          "material": m.name})
         ax.legend(loc="best", fontsize=8.5, frameon=False)
-        return {"value": sy, "max": vmax, "exceeded": exceeded, "drawn": drawn, "label": label}
+        state = dict(lines[0])
+        state.update(lines=lines, exceeded=any(x["exceeded"] for x in lines),
+                     drawn=any(x["drawn"] for x in lines))
+        return state
 
     def _export(self) -> None:
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export graph data", "graph.csv", "CSV (*.csv)")

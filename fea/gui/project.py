@@ -43,6 +43,7 @@ __all__ = [
     "Project",
     "Fixture",
     "Load",
+    "MaterialAssignment",
     "SplitLine",
     "MeshControl",
     "MeshSettings",
@@ -80,6 +81,13 @@ SHAPES = {
     "box": ("Box (3D)", 3, [("length", "Length x (mm)", 100.0), ("width", "Width y (mm)", 40.0),
                             ("height", "Height z (mm)", 20.0)]),
     "cylinder": ("Cylinder (3D)", 3, [("radius", "Radius (mm)", 10.0), ("length", "Length z (mm)", 100.0)]),
+    "bonded_strips": ("Two bonded strips (2D)", 2, [("width1", "Width of part 1, x (mm)", 50.0),
+                                                     ("width2", "Width of part 2, x (mm)", 50.0),
+                                                     ("height", "Height (mm)", 20.0)]),
+    "bonded_blocks": ("Two bonded blocks (3D)", 3, [("length1", "Length of block 1, x (mm)", 50.0),
+                                                     ("length2", "Length of block 2, x (mm)", 50.0),
+                                                     ("width", "Width y (mm)", 40.0),
+                                                     ("height", "Height z (mm)", 20.0)]),
 }
 
 _FEA_GROUP_PREFIX = "fea_"
@@ -270,6 +278,40 @@ class MeshControl:
 
 
 @dataclass(frozen=True)
+class MaterialAssignment:
+    """A material for some bodies (3D: volumes, 2D: faces) instead of the model's main material.
+
+    ``centers`` and ``boxes``: where the bodies are (their centres and bounding boxes
+    ``(xmin, ymin, zmin, xmax, ymax, zmax)``, mm), to find them again when split lines or a reload
+    renumber the entities. A body cut in pieces (a 2D split line) gives its material to each piece.
+    """
+
+    name: str
+    dim: int
+    tags: tuple[int, ...]
+    material: Material
+    centers: tuple[tuple[float, float, float], ...] = ()
+    boxes: tuple[tuple[float, ...], ...] = ()
+
+    def describe(self) -> str:
+        body = "body" if len(self.tags) == 1 else "bodies"
+        shown = ", ".join(str(t) for t in self.tags[:6]) + (", ..." if len(self.tags) > 6 else "")
+        return f"{self.material.name} on {body} {shown}"
+
+
+def _bond_bodies(gmsh) -> None:
+    """Fragment all bodies of the model together, so bodies that touch share their faces (2D:
+    edges) and get one connected mesh: they are bonded. Single bodies are left alone."""
+    occ = gmsh.model.occ
+    dim = max((d for d, _ in occ.getEntities()), default=0)
+    if dim < 2:
+        return
+    bodies = occ.getEntities(dim)
+    if len(bodies) > 1:
+        occ.fragment(bodies, [])
+
+
+@dataclass(frozen=True)
 class _State:
     """One entry of the undo history: everything the user can change (no mesh or results)."""
 
@@ -284,12 +326,13 @@ class _State:
     gravity: tuple
     counter: tuple
     delta_T: float = 0.0
+    material_assignments: tuple = ()
     geometry: int = field(default=0, compare=False)   # geometry version the entity tags refer to
 
 
 def _change_text(before: _State, after: _State) -> str:
     """Short description of what changed between two states ("add Fixture-2", "material", ...)."""
-    for attr in ("split_lines", "fixtures", "loads", "mesh_controls"):
+    for attr in ("split_lines", "fixtures", "loads", "mesh_controls", "material_assignments"):
         a = {x.name: x for x in getattr(before, attr)}
         b = {x.name: x for x in getattr(after, attr)}
         added = [n for n in b if n not in a]
@@ -385,6 +428,7 @@ class Project:
         self.loads: list[Load] = []
         self.split_lines: list[SplitLine] = []
         self.mesh_controls: list[MeshControl] = []
+        self.material_assignments: list[MaterialAssignment] = []   # other materials on some bodies
         self.geometry_note = ""          # what the last split-line change did to fixtures / loads
         self._base_geometry: Path | None = None   # BREP of the geometry before any split line
         self._tmpdir: str | None = None
@@ -400,7 +444,7 @@ class Project:
         self._stl_measures: tuple[float, float] | None = None
         self.stl_unit = "mm"             # unit of the numbers in the STL file (scaled to mm on open)
         self._preview = False
-        self._counter = {"fixture": 0, "load": 0, "split": 0, "control": 0}
+        self._counter = {"fixture": 0, "load": 0, "split": 0, "control": 0, "material": 0}
         self._fea_groups: list[tuple[int, int]] = []
         self.gravity_on = False
         self.gravity_direction: tuple[float, float, float] | None = None   # None: -y (2D) / -z (3D)
@@ -498,6 +542,12 @@ class Project:
                     self._reset_model()
                     raise ValueError(f"{display_name}: could not find the outside of the mesh ({exc})") from exc
             self._mesh_only = True
+        else:
+            try:
+                _bond_bodies(gmsh)            # touching bodies share their faces: bonded together
+                gmsh.model.occ.synchronize()
+            except Exception:
+                pass                          # leave the bodies as they are
         self._finish_load(display_name, source)
 
     def _make_stl_volume(self) -> None:
@@ -570,6 +620,13 @@ class Project:
             occ.addBox(0, 0, 0, values["length"], values["width"], values["height"])
         elif kind == "cylinder":
             occ.addCylinder(0, 0, 0, 0, 0, values["length"], values["radius"])
+        elif kind == "bonded_strips":           # two parts sharing an edge (one material each)
+            occ.addRectangle(0, 0, 0, values["width1"], values["height"])
+            occ.addRectangle(values["width1"], 0, 0, values["width2"], values["height"])
+        elif kind == "bonded_blocks":           # two blocks sharing a face (one material each)
+            occ.addBox(0, 0, 0, values["length1"], values["width"], values["height"])
+            occ.addBox(values["length1"], 0, 0, values["length2"], values["width"], values["height"])
+        _bond_bodies(gmsh)
         occ.synchronize()
         dims = ", ".join(f"{v:g}" for v in values.values())
         self._finish_load(f"{label.split(' (')[0]} {dims}", None)
@@ -784,7 +841,7 @@ class Project:
         return tags
 
     def _next_name(self, kind: str, prefix: str) -> str:
-        self._counter[kind] += 1
+        self._counter[kind] = self._counter.get(kind, 0) + 1
         return f"{prefix}-{self._counter[kind]}"
 
     def make_fixture(self, dim: int, tags, components: str = "xyz", name: str | None = None,
@@ -964,7 +1021,9 @@ class Project:
             return self.loads
         if isinstance(item, MeshControl):
             return self.mesh_controls
-        raise TypeError(f"not a fixture, load, split line or mesh control: {item!r}")
+        if isinstance(item, MaterialAssignment):
+            return self.material_assignments
+        raise TypeError(f"not a fixture, load, split line, mesh control or material: {item!r}")
 
     def replace_item(self, old, new) -> None:
         """Replace a fixture, load, split line or mesh control (after editing)."""
@@ -995,6 +1054,122 @@ class Project:
         if isinstance(item, MeshControl):
             self.mesh_is_current = False
         self._changed()
+
+    # ------------------------------------------------------------------ materials of bodies
+    def bodies(self) -> list[EntityInfo]:
+        """The bodies of the model (3D: volumes, 2D: faces); a part made of one piece has one."""
+        return self.entities(self.model_dim) if self.has_model else []
+
+    def make_material_assignment(self, tags, material: Material, name: str | None = None) -> MaterialAssignment:
+        """Build (and check) an assignment of ``material`` to the bodies ``tags``."""
+        if not isinstance(material, Material):
+            raise ValueError("choose a material")
+        tags = self._check_entities(self.model_dim, tags, [self.model_dim], "material")
+        info = {e.tag: e for e in self.bodies()}
+        centers = tuple(tuple(float(x) for x in info[t].centroid) for t in tags)
+        boxes = tuple(tuple(float(x) for x in self._gmsh.model.getBoundingBox(self.model_dim, t)) for t in tags)
+        return MaterialAssignment(name or self._next_name("material", "Material"), self.model_dim, tags,
+                                  material, centers, boxes)
+
+    def assign_material(self, tags, material: Material, name: str | None = None) -> MaterialAssignment:
+        """Give the bodies ``tags`` (volumes; 2D: faces) their own material."""
+        ma = self.make_material_assignment(tags, material, name)
+        self.add_item(ma)
+        return ma
+
+    def materials_by_body(self) -> dict[int, Material]:
+        """{body tag: material} of the bodies that do not use the main material (later
+        assignments win)."""
+        out: dict[int, Material] = {}
+        for ma in self.material_assignments:
+            for t in ma.tags:
+                out[int(t)] = ma.material
+        return out
+
+    def used_materials(self) -> list[Material]:
+        """Every material the solve will use: the main one first (if any body still uses it)."""
+        assigned = self.materials_by_body()
+        out = []
+        if self.material is not None and any(b.tag not in assigned for b in self.bodies()):
+            out.append(self.material)
+        for m in assigned.values():
+            if m not in out:
+                out.append(m)
+        return out
+
+    def bodies_of(self, dim: int, tags) -> list[int]:
+        """The bodies that the entities (dim, tags) belong to (e.g. the volume of a clicked face)."""
+        if dim == self.model_dim:
+            return sorted({int(t) for t in tags})
+        gmsh = self._gmsh
+        out: set[int] = set()
+        for t in tags:
+            frontier = {(dim, int(t))}
+            while frontier:
+                d, tag = frontier.pop()
+                if d == self.model_dim:
+                    out.add(tag)
+                    continue
+                up, _ = gmsh.model.getAdjacencies(d, tag)
+                frontier |= {(d + 1, int(u)) for u in up}
+        return sorted(out)
+
+    def body_faces(self, tags) -> list[int]:
+        """Boundary entities (3D: faces, 2D: edges) of bodies, to show them in the 3D view."""
+        out: set[int] = set()
+        for t in tags:
+            _, down = self._gmsh.model.getAdjacencies(self.model_dim, int(t))
+            out |= {int(x) for x in down}
+        return sorted(out)
+
+    def _find_bodies(self, centers, boxes=(), known=()) -> tuple[int, ...]:
+        """Bodies at ``centers``: bodies keep their place when split lines or a reload renumber
+        them. A centre with no body there (the body was cut in pieces) takes the new pieces inside
+        its bounding box - the bodies inside it whose centre is none of the ``known`` centres."""
+        bodies = self.bodies()
+        tol = 1e-5 * self.size
+
+        def at(c):
+            best = min(bodies, key=lambda b: float(np.linalg.norm(np.subtract(b.centroid, c))), default=None)
+            ok = best is not None and np.linalg.norm(np.subtract(best.centroid, c)) <= tol
+            return best.tag if ok else None
+
+        found = set()
+        for i, c in enumerate(centers):
+            tag = at(c)
+            if tag is not None:
+                found.add(tag)
+            elif i < len(boxes):
+                lo, hi = np.asarray(boxes[i][:3]) - tol, np.asarray(boxes[i][3:]) + tol
+                for b in bodies:
+                    if any(np.linalg.norm(np.subtract(b.centroid, k)) <= tol for k in known):
+                        continue           # a body that is still there (it has its own material)
+                    bb = np.asarray(self._gmsh.model.getBoundingBox(self.model_dim, b.tag))
+                    if np.all(bb[:3] >= lo) and np.all(bb[3:] <= hi):
+                        found.add(b.tag)
+        return tuple(sorted(found))
+
+    def _moved(self, ma: MaterialAssignment, tags) -> MaterialAssignment:
+        """``ma`` on its renumbered (or cut) bodies, with their new centres and boxes."""
+        info = {e.tag: e for e in self.bodies()}
+        return replace(ma, tags=tuple(tags),
+                       centers=tuple(tuple(float(x) for x in info[t].centroid) for t in tags),
+                       boxes=tuple(tuple(float(x) for x in self._gmsh.model.getBoundingBox(self.model_dim, t))
+                                   for t in tags))
+
+    def _refind_assignments(self, items) -> tuple[list, list[str]]:
+        """Material assignments with their bodies found again by position; names of lost ones."""
+        existing = {b.tag for b in self.bodies()}
+        known = [c for ma in items for c in ma.centers]
+        out, lost = [], []
+        for ma in items:
+            tags = (self._find_bodies(ma.centers, ma.boxes, known) if ma.centers
+                    else tuple(t for t in ma.tags if t in existing))
+            if tags:
+                out.append(ma if tags == tuple(ma.tags) else self._moved(ma, tags))
+            else:
+                lost.append(ma.name)
+        return out, lost
 
     # ------------------------------------------------------------------ mesh controls
     def make_mesh_control(self, dim: int, tags, size: float, name: str | None = None) -> MeshControl:
@@ -1212,6 +1387,8 @@ class Project:
         self.fixtures = [f for f in map(moved, self.fixtures) if f is not None]
         self.loads = [ld for ld in map(moved, self.loads) if ld is not None]
         self.mesh_controls = [c for c in map(moved, self.mesh_controls) if c is not None]
+        self.material_assignments, lost = self._refind_assignments(self.material_assignments)
+        dropped += lost
         self._snaps.setdefault(self._geometry_version, old)
         self._geometry_version += 1
         self._snaps[self._geometry_version] = new
@@ -1230,7 +1407,8 @@ class Project:
         return _State(tuple(self.fixtures), tuple(self.loads), tuple(self.split_lines), tuple(self.mesh_controls),
                       self.material, self.thickness, self.plane, self.mesh_settings,
                       (self.gravity_on, self.gravity_direction, self.gravity_magnitude),
-                      tuple(sorted(self._counter.items())), self.delta_T, self._geometry_version)
+                      tuple(sorted(self._counter.items())), self.delta_T, tuple(self.material_assignments),
+                      self._geometry_version)
 
     def reset_history(self) -> None:
         """Forget the undo history; the current model becomes the first state."""
@@ -1328,6 +1506,7 @@ class Project:
                     groups.append(out)
             before = (self.mesh_settings, tuple(self.mesh_controls))
             self.fixtures, self.loads, self.mesh_controls = groups
+            self.material_assignments = self._refind_assignments(st.material_assignments)[0]
             self.material = st.material
             self.thickness, self.plane = st.thickness, st.plane
             self.mesh_settings = st.mesh_settings
@@ -1879,7 +2058,8 @@ class Project:
         """
         if not self.has_model:
             raise ValueError("open or create a model first")
-        if self.material is None:
+        assigned = self.materials_by_body()
+        if self.material is None and (not assigned or any(b.tag not in assigned for b in self.bodies())):
             raise ValueError("assign a material first (Material library)")
         if self.mesh is None or not self.mesh_is_current:
             raise ValueError("mesh the model first (Mesh button)")
@@ -1887,15 +2067,18 @@ class Project:
             raise ValueError("add at least one fixture: an unsupported part moves freely and cannot be solved")
         if not self.has_loading:
             raise ValueError("add a load (or gravity, a temperature change or an enforced displacement) first")
-        if self.gravity_on and self.material.density is None:
-            raise ValueError(f"{self.material.name} has no density, so gravity cannot be applied")
-        if self.delta_T and self.material.alpha is None:
-            raise ValueError(f"{self.material.name} has no thermal expansion coefficient, so a temperature "
-                             "change cannot be applied (give one in a custom material)")
+        used = self.used_materials()
+        for m in used:
+            if self.gravity_on and m.density is None:
+                raise ValueError(f"{m.name} has no density, so gravity cannot be applied")
+            if self.delta_T and m.alpha is None:
+                raise ValueError(f"{m.name} has no thermal expansion coefficient, so a temperature "
+                                 "change cannot be applied (give one in a custom material)")
         lc = self.build_load_case()
-        material = self.material
+        material = self.material if self.material is not None else used[0]
         options = dict(plane=self.plane, gravity=self.gravity_vector() if self.gravity_on else None,
-                       alpha=(material.alpha or 0.0) if self.delta_T else 0.0, delta_T=self.delta_T)
+                       alpha=(material.alpha or 0.0) if self.delta_T else 0.0, delta_T=self.delta_T,
+                       materials=assigned or None)
         return lambda: solve_static(lc, material, **options)
 
     def accept_result(self, result: StaticResult, version: int) -> StaticResult:
@@ -2033,8 +2216,20 @@ class Project:
         if not self.has_model:
             return [("warning", "No model: open a file or create a shape")]
         out = []
-        out.append(("ok", f"Material: {self.material.name}") if self.material else
-                   ("warning", "No material assigned (Material Library)"))
+        assigned = self.materials_by_body()
+        uncovered = [b.tag for b in self.bodies() if b.tag not in assigned]
+        if self.material is not None:
+            out.append(("ok", f"Material: {self.material.name}"
+                        + (" (other bodies: see Materials)" if assigned and uncovered else "")))
+        elif assigned and not uncovered:
+            out.append(("ok", "Material: every body has its own"))
+        else:
+            out.append(("warning", "No material assigned (Material Library)"))
+        if self.material_assignments:
+            names = ", ".join(dict.fromkeys(m.name for m in assigned.values()))
+            out.append(("ok", f"{len(self.material_assignments)} body material(s): {names}"))
+        if len(self.bodies()) > 1 and not self._mesh_only:
+            out.append(("ok", f"{len(self.bodies())} bodies, bonded where they touch"))
         out.append(("ok", f"{len(self.fixtures)} fixture(s)") if self.fixtures else
                    ("warning", "No fixtures: the part could move freely"))
         if self.loads:
@@ -2042,8 +2237,9 @@ class Project:
         elif not self.has_loading:
             out.append(("warning", "No loads"))
         if self.delta_T:
-            if self.material is not None and self.material.alpha is None:
-                out.append(("warning", f"Temperature change: {self.material.name} has no thermal expansion"))
+            no_alpha = [m.name for m in self.used_materials() if m.alpha is None]
+            if no_alpha:
+                out.append(("warning", f"Temperature change: {', '.join(no_alpha)} has no thermal expansion"))
             else:
                 out.append(("ok", f"Temperature change {units.fmt(self.delta_T, 'temperature_change', 4)}"))
         if self.mesh is None:

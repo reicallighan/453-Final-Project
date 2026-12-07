@@ -37,8 +37,8 @@ import numpy as np
 from ..materials import Material
 from . import split_lines as _split
 from . import units
-from .project import (MESH_EXTENSIONS, PROJECT_EXTENSION, STL_EXTENSIONS, Fixture, Load, MeshControl,
-                      MeshSettings, Project)
+from .project import (MESH_EXTENSIONS, PROJECT_EXTENSION, STL_EXTENSIONS, Fixture, Load,
+                      MaterialAssignment, MeshControl, MeshSettings, Project)
 from .split_lines import SplitLine
 
 __all__ = ["save", "load", "FORMAT", "VERSION"]
@@ -247,6 +247,11 @@ def save(project: Project, path: str | os.PathLike, *, include_results: bool = F
         "fixtures": [_anchored(x, snap) for x in project.fixtures],
         "loads": [_anchored(x, snap) for x in project.loads],
         "mesh_controls": [_anchored(x, snap) for x in project.mesh_controls],
+        "material_assignments": [{"name": x.name, "dim": x.dim, "tags": list(x.tags),
+                                  "material": _material_dict(x.material),
+                                  "centers": [list(c) for c in x.centers],
+                                  "boxes": [list(b) for b in x.boxes]}
+                                 for x in project.material_assignments],
     }
     with tempfile.TemporaryDirectory(prefix="megn453-fea-save-") as tmp:
         member, kind = _geometry_file(project, Path(tmp))
@@ -361,6 +366,16 @@ def load(project: Project, path: str | os.PathLike) -> None:
         project.fixtures = [x for x in (resolve(Fixture, d) for d in data.get("fixtures", [])) if x]
         project.loads = [x for x in (resolve(Load, d) for d in data.get("loads", [])) if x]
         project.mesh_controls = [x for x in (resolve(MeshControl, d) for d in data.get("mesh_controls", [])) if x]
+        assignments = []
+        for d in data.get("material_assignments", []):
+            m = _material(d.get("material"))
+            if m is None:
+                continue
+            assignments.append(MaterialAssignment(d["name"], int(d["dim"]), tuple(int(t) for t in d["tags"]), m,
+                                                  tuple(tuple(float(v) for v in c) for c in d.get("centers", [])),
+                                                  tuple(tuple(float(v) for v in b) for b in d.get("boxes", []))))
+        project.material_assignments, lost = project._refind_assignments(assignments)
+        notes.extend(f"{name}: its bodies were not found" for name in lost)
     finally:
         project._restoring = False
     project.project_path = path

@@ -17,7 +17,9 @@ from .dialogs import (
     LoadDialog,
     MeshControlDialog,
     SplitLineDialog,
+    MaterialAssignmentDialog,
     MaterialLibraryDialog,
+    MathDialog,
     MeshDialog,
     ModelSettingsDialog,
     NewShapeDialog,
@@ -30,12 +32,12 @@ from .dialogs import (
 )
 from . import app_settings, units
 from .project import (DIM_NAMES, OPEN_FILE_FILTER, PROJECT_EXTENSION, SOLIDWORKS_EXTENSIONS, STL_EXTENSIONS,
-                      STL_UNITS, Fixture, Load, MeshControl, Project, SplitLine, stl_size)
+                      STL_UNITS, Fixture, Load, MaterialAssignment, MeshControl, Project, SplitLine, stl_size)
 from .viewer import (COLOR_CONTROL, COLOR_FIXTURE, COLOR_LOAD, COLOR_SCHEMES, COLOR_SPLIT, ModelViewer,
                      auto_scale)
 
 #: sidebar item kinds that can be edited and deleted
-_EDITABLE = ("fixture", "load", "split", "control")
+_EDITABLE = ("fixture", "load", "split", "control", "bodymat")
 
 ROLE_ITEM = QtCore.Qt.UserRole + 1
 
@@ -170,6 +172,15 @@ class MainWindow(QtWidgets.QMainWindow):
                                "Apply a force, pressure or traction")
         self.act_mat = action("Material library", self.material_library, _icon_from_text("M", "#6a4ce2"),
                               "Ctrl+M", "Browse materials and assign one to the model")
+        self.act_bodymat = action("Material of bodies...", self.add_body_material, _icon_from_text("M", "#9b7ff0"),
+                                  "Ctrl+Shift+M", "Give some bodies (volumes; 2D: faces) their own material - "
+                                                  "for parts made of several bonded pieces")
+        self.act_export = action("Export results...", self.export_results, shortcut="Ctrl+E",
+                                 tip="Save the results per node as a CSV table (Excel, MATLAB) or a ParaView "
+                                     ".vtu file")
+        self.act_math = action("Show the math...", self.show_math,
+                               tip="The steps of the solve with this model's numbers: D, B, kₑ, K, F, "
+                                   "K u = F, strain, stress and reactions")
         self.act_mesh = action("Mesh", self.mesh, _icon_from_text("#", "#008a17"), "Ctrl+G",
                                "Generate the finite-element mesh")
         self.act_solve = action("Solve", self.solve, _icon_from_text("S", "#f47230"), "F5",
@@ -219,6 +230,7 @@ class MainWindow(QtWidgets.QMainWindow):
         m.addSeparator()
         m.addAction(self.act_picture)
         m.addAction(self.act_report)
+        m.addAction(self.act_export)
         m.addSeparator()
         m.addAction(action("Open in Gmsh GUI", self.open_in_gmsh, tip="Inspect the model in Gmsh's own window"))
         m.addSeparator()
@@ -227,8 +239,8 @@ class MainWindow(QtWidgets.QMainWindow):
         m.addAction(self.act_undo)
         m.addAction(self.act_redo)
         m = self.menuBar().addMenu("&Model")
-        for a in (self.act_split, self.act_fix, self.act_load, self.act_mat, self.act_mesh, self.act_control,
-                  self.act_solve, self.act_conv):
+        for a in (self.act_split, self.act_fix, self.act_load, self.act_mat, self.act_bodymat, self.act_mesh,
+                  self.act_control, self.act_solve, self.act_conv):
             m.addAction(a)
         m.addAction(action("2D settings (thickness)...", self.model_settings))
         m = self.menuBar().addMenu("&View")
@@ -240,6 +252,7 @@ class MainWindow(QtWidgets.QMainWindow):
         hm = self.menuBar().addMenu("&Help")
         hm.addAction(action("Verification benchmarks...", self.verification,
                             tip="Solve problems with known answers and compare (python -m fea verify)"))
+        hm.addAction(self.act_math)
         self.units_group = QtGui.QActionGroup(self)
         self.unit_actions = {}
         for key, label in units.SYSTEMS.items():
@@ -350,9 +363,13 @@ class MainWindow(QtWidgets.QMainWindow):
         rep_btn = QtWidgets.QPushButton("Report...")
         rep_btn.setToolTip("Save an analysis report (PDF or HTML)")
         rep_btn.clicked.connect(self.save_report)
+        data_btn = QtWidgets.QPushButton("Data...")
+        data_btn.setToolTip("Save the results per node: CSV table or ParaView .vtu")
+        data_btn.clicked.connect(lambda: self.export_results())
         export_row.addWidget(QtWidgets.QLabel("Save:"))
         export_row.addWidget(pic)
         export_row.addWidget(rep_btn)
+        export_row.addWidget(data_btn)
         row = QtWidgets.QHBoxLayout()
         self.view_btn = QtWidgets.QPushButton("Model view")
         self.view_btn.clicked.connect(self._toggle_view)
@@ -361,9 +378,13 @@ class MainWindow(QtWidgets.QMainWindow):
         graph = QtWidgets.QPushButton("Graph...")
         graph.setToolTip("Displacement (or any result) along the part")
         graph.clicked.connect(self.show_graph)
+        math_btn = QtWidgets.QPushButton("Math...")
+        math_btn.setToolTip("Show the math: the steps of the solve with this model's numbers")
+        math_btn.clicked.connect(self.show_math)
         row.addWidget(self.view_btn)
         row.addWidget(graph)
         row.addWidget(report)
+        row.addWidget(math_btn)
         form.addRow("Show", self.field_combo)
         form.addRow("Colors", self.colors_combo)
         scale_row = QtWidgets.QHBoxLayout()
@@ -392,10 +413,12 @@ class MainWindow(QtWidgets.QMainWindow):
         has = p.has_model
         for a in (self.act_split, self.act_fix, self.act_load, self.act_mat, self.act_mesh, self.act_solve,
                   self.act_conv, self.act_reset, self.act_save, self.act_save_as, self.act_picture,
-                  self.act_control):
+                  self.act_control, self.act_bodymat):
             a.setEnabled(has)
         self.act_control.setEnabled(has and not p.is_mesh_only)
         self.act_report.setEnabled(p.result_is_current)
+        self.act_export.setEnabled(p.result_is_current)
+        self.act_math.setEnabled(p.result_is_current)
         self.act_undo.setEnabled(p.can_undo)
         self.act_redo.setEnabled(p.can_redo)
         self.act_undo.setText(f"Undo {p.undo_text()}" if p.can_undo else "Undo")
@@ -478,8 +501,13 @@ class MainWindow(QtWidgets.QMainWindow):
             child(mat, f"E = {units.to_display(m.E, 'stress'):,.0f} {S}, ν = {m.nu:g}", ("material", None))
             child(mat, f"G = {units.to_display(m.G, 'stress'):,.0f} {S}, "
                        f"Sy = {units.to_display(m.yield_strength, 'stress'):,.0f} {S}", ("material", None))
+        elif p.has_model and p.bodies() and all(b.tag in p.materials_by_body() for b in p.bodies()):
+            child(mat, "(every body has its own material)", ("material", None))
         else:
             child(mat, "(none - double-click to choose)", ("material", None))
+        for ma in p.material_assignments:
+            c = child(mat, f"{ma.name}: {ma.describe()}", ("bodymat", ma), "Double-click to edit, Delete to remove")
+            c.setIcon(0, _icon_from_text("M", "#9b7ff0"))
         fx = section(f"Fixtures ({len(p.fixtures)})", _icon_from_text("F", COLOR_FIXTURE))
         for f in p.fixtures:
             child(fx, f"{f.name}: {f.describe(p.ndim)}", ("fixture", f), "Double-click to edit, Delete to remove")
@@ -951,8 +979,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _follow_picker_dim(self, dlg) -> None:
         checked = dlg.picker.checked()
-        if not checked or checked[0] == self.viewer.mode:
-            return
+        if not checked or checked[0] == self.viewer.mode or checked[0] not in self.mode_actions:
+            return          # (volumes are picked through their faces, edges or points)
         dim, tags = checked
         self.set_selection_mode(dim)          # (clears the view selection, which the list follows)
         dlg.picker.set_checked(dim, tags)
@@ -1034,6 +1062,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self._show_item_dialog(MeshControlDialog(self.project, control if isinstance(control, MeshControl) else None,
                                                  selection=self.viewer.selection, parent=self))
 
+    def add_body_material(self, assignment: MaterialAssignment | None = None, material=None) -> None:
+        """Give some bodies their own material (several bonded pieces made of different materials)."""
+        if not self._require_model():
+            return
+        self.show_model_view()
+        dlg = MaterialAssignmentDialog(self.project, assignment if isinstance(assignment, MaterialAssignment)
+                                       else None, selection=self.viewer.selection, material=material, parent=self)
+        self._show_item_dialog(dlg)
+        if len(self.project.bodies()) < 2:
+            self.statusBar().showMessage("This model is one body: a body material replaces its main material. "
+                                         "Open a STEP file with several solids or New shape > Two bonded "
+                                         "blocks to use more than one.", 12000)
+
     # ------------------------------------------------------------------ undo / redo, units
     def undo(self) -> None:
         self._undo_redo(self.project.undo, "Undid", self.project.can_undo)
@@ -1094,6 +1135,8 @@ class MainWindow(QtWidgets.QMainWindow):
         dlg.assigned.connect(lambda m: (self.refresh(), self.statusBar().showMessage(f"Material: {m.name}", 6000)))
         dlg.exec()
         self.refresh()
+        if dlg.for_bodies is not None:          # "Assign to bodies..."
+            self.add_body_material(material=dlg.for_bodies)
 
     def model_settings(self) -> None:
         if not self._require_model():
@@ -1457,6 +1500,55 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as exc:
             self._error("Graph", exc)
 
+    def export_results(self, path: str | None = None) -> str | None:
+        """Save the results per node as CSV or as a ParaView .vtu file (by the file's extension),
+        in the units shown (SI or US)."""
+        p = self.project
+        if p.result is None or not p.result_is_current:
+            QtWidgets.QMessageBox.information(self, "Export results", "Solve the model first.")
+            return None
+        if not path:
+            stem = Path(p.project_path.name if p.project_path else p.name).stem
+            path, chosen = QtWidgets.QFileDialog.getSaveFileName(
+                self, "Export results", str(Path.home() / f"{stem} results.csv"),
+                "CSV table (*.csv);;ParaView (*.vtu)")
+            if not path:
+                return None
+            if not Path(path).suffix:
+                path += ".vtu" if "vtu" in chosen else ".csv"
+        from .. import export
+
+        def convert(values, unit):
+            quantity = {"mm": "length", "MPa": "stress"}.get(unit)
+            if quantity is None:
+                return values, unit
+            return units.to_display(values, quantity), units.unit(quantity)
+
+        try:
+            with self._busy("Exporting results..."):
+                if Path(path).suffix.lower() == ".vtu":
+                    export.export_vtu(p.result, path, convert)
+                else:
+                    export.export_csv(p.result, path, convert)
+        except Exception as exc:
+            self._error("Export results", exc)
+            return None
+        self.statusBar().showMessage(f"Saved results {path}", 8000)
+        return str(path)
+
+    def show_math(self) -> None:
+        r = self.project.result
+        if r is None or not self.project.result_is_current:
+            QtWidgets.QMessageBox.information(self, "Show the math", "Solve the model first.")
+            return
+        try:
+            with self._busy("Writing out the math..."):
+                dlg = MathDialog(r, self)
+        except Exception as exc:
+            self._error("Show the math", exc)
+            return
+        dlg.exec()
+
     def show_report(self) -> None:
         r = self.project.result
         if r is None:
@@ -1477,6 +1569,10 @@ class MainWindow(QtWidgets.QMainWindow):
         data = self._tree_item(current)
         if data and data[0] in ("fixture", "load", "control"):
             self.viewer.highlight(data[1].dim, data[1].tags)
+        elif data and data[0] == "bodymat":
+            ma = data[1]
+            self.viewer.highlight(*((ma.dim - 1, self.project.body_faces(ma.tags)) if ma.dim == 3
+                                    else (ma.dim, ma.tags)))
         elif data and data[0] == "split":
             self.viewer.highlight(data[1].dim, self.project.split_entities(data[1]))
         elif self._open_dialog is None:
@@ -1495,6 +1591,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.add_load(obj)
         elif kind == "control":
             self.add_mesh_control(obj)
+        elif kind == "bodymat":
+            self.add_body_material(obj)
         elif kind == "material":
             self.material_library()
         elif kind == "mesh":
@@ -1526,6 +1624,7 @@ class MainWindow(QtWidgets.QMainWindow):
             menu.addAction(self.act_fix)
             menu.addAction(self.act_load)
             menu.addAction(self.act_mat)
+            menu.addAction(self.act_bodymat)
             menu.addAction(self.act_mesh)
             menu.addAction(self.act_control)
             menu.addAction(self.act_solve)

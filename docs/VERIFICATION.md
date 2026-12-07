@@ -17,7 +17,8 @@ model is not changed. The test suite runs them too ([tests/test_verification.py]
 
 ## Results
 
-Material: ASTM A36 steel (E = 200 000 MPa, ν = 0.26, ρ = 7850 kg/m³, α = 11.7·10⁻⁶ /K).
+Material: ASTM A36 steel (E = 200 000 MPa, ν = 0.26, ρ = 7850 kg/m³, α = 11.7·10⁻⁶ /K), except
+the two-material case.
 Quadratic elements unless noted. fea 0.2.0, Gmsh 4.15.2.
 
 | Case | Quantity | Expected | FEA | Unit | Error % | Limit % | Reference |
@@ -33,6 +34,8 @@ Quadratic elements unless noted. fea 0.2.0, Gmsh 4.15.2.
 | Enforced displacement 0.1 mm | force to pull the bar | 160000 | 160000 | N | 3.46e-13 | 1e-06 | F = EAδ/L |
 | Self-weight | total vertical reaction | 6.15858 | 6.15858 | N | 1.44e-14 | 1e-06 | R = ρgV |
 | Bearing load on a hole (2D) | total reaction in x | -2000 | -2000 | N | 1.75e-12 | 1e-06 | ΣR = −F |
+| Two materials in series | displacement at the bond | 0.00714286 | 0.00714286 | mm | 4.49e-13 | 1e-06 | δ = FL₁/(E₁A) + FL₂/(E₂A) |
+| Two materials in series | end displacement | 0.00964286 | 0.00964286 | mm | 4.86e-13 | 1e-06 | δ = FL₁/(E₁A) + FL₂/(E₂A) |
 
 ## The cases
 
@@ -68,3 +71,12 @@ equals the weight ρgV.
 
 **Bearing load on a hole**. A 2000 N pin load on the hole of the 2D plate, fixed on the far edge.
 The cosine pressure is scaled so the nodal forces add up to exactly the load.
+
+**Two materials in series** (New shape > Two bonded blocks: 50 + 50 mm long, 40 × 20 mm,
+linear tetrahedra). The first block is a material with E = 70 GPa and the second, assigned with
+Model > Material of bodies, has E = 200 GPa. Both have ν = 0. Rollers as for the axial bar, and
+8 kN pulls on the end. The blocks act like two springs in series:
+δ = FL₁/(E₁A) + FL₂/(E₂A). With ν = 0 neither block contracts sideways, so the bond between them
+adds no stress and the answer is exact. Real materials with different ν/E would pull on each other
+sideways at the bond, and the end displacement differs from the 1D formula by a fraction of a
+percent.

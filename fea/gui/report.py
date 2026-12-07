@@ -81,7 +81,20 @@ def build_html(project, *, image: str | None = None, image_caption: str = "") ->
     # ---- material
     parts.append("<h2>Material</h2>")
     m = p.material
-    if m is None:
+    if p.material_assignments:
+        # several materials: one row each, with the bodies it is on
+        assigned = p.materials_by_body()
+        rows = []
+        for mat in p.used_materials():
+            on = [b.tag for b in p.bodies() if assigned.get(b.tag, m) is mat]
+            rows.append([mat.name, ", ".join(map(str, on)) or "-", units.fmt(mat.E, "stress", 5), f"{mat.nu:g}",
+                         units.fmt(mat.yield_strength, "stress", 5),
+                         units.fmt(mat.density, "density", 4) if mat.density else "-",
+                         f"{units.to_display(mat.alpha, 'expansion'):.4g}" if mat.alpha else "-"])
+        parts.append(f"<p>{len(p.bodies())} bodies, bonded where they touch.</p>")
+        parts.append(_table(["Material", "Bodies", "E", "ν", "Yield strength", "Density",
+                             f"α ({units.unit('expansion')})"], rows))
+    elif m is None:
         parts.append("<p class='warn'>No material assigned.</p>")
     else:
         rows = [["Name", m.name + (f" ({m.description})" if m.description else "")],
@@ -102,7 +115,8 @@ def build_html(project, *, image: str | None = None, image_caption: str = "") ->
         rows.append(["Gravity", "Body force", f"{units.fmt(p.gravity_magnitude, 'acceleration', 5)} along "
                                               f"({', '.join(f'{v / p.gravity_magnitude:.3g}' for v in g)})"])
     if p.delta_T:
-        a = p.material.alpha if p.material is not None else None
+        used = p.used_materials()
+        a = used[0].alpha if len(used) == 1 else None
         rows.append(["Temperature change", "Thermal", f"ΔT = {units.fmt(p.delta_T, 'temperature_change', 5)}"
                      + (f", α = {units.to_display(a, 'expansion'):.4g} {units.unit('expansion')}" if a else "")])
     rows += [[s.name, "Split line", s.describe()] for s in p.split_lines]
