@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .dialogs import (
@@ -30,6 +31,7 @@ from .dialogs import (
     SolveDialog,
     VerificationDialog,
 )
+from ..beam import beam_summary
 from . import app_settings, units
 from .project import (DIM_NAMES, OPEN_FILE_FILTER, PROJECT_EXTENSION, SOLIDWORKS_EXTENSIONS, STL_EXTENSIONS,
                       STL_UNITS, Fixture, Load, MaterialAssignment, MeshControl, Project, SplitLine, stl_size)
@@ -553,6 +555,7 @@ class MainWindow(QtWidgets.QMainWindow):
                   ("results", "Factor of safety"))
             child(rs, f"σ1 max {units.fmt(pr[:, 0].max(), 'stress')}, σ3 min {units.fmt(pr[:, 2].min(), 'stress')}",
                   ("results", "Max principal stress (σ1)"))
+            self._beam_results(rs, r, child)
             R = units.to_display(r.reactions.sum(axis=0), "force")
             child(rs, "Reactions ΣR = (" + ", ".join(f"{x:.4g}" for x in R) + f") {units.unit('force')}",
                   ("report", None))
@@ -563,6 +566,57 @@ class MainWindow(QtWidgets.QMainWindow):
             ok = r.checks["global"] < 1e-8 and r.checks["nodal"] < 1e-8
             child(rs, ("✓" if ok else "⚠") + f" Equilibrium (residual {max(r.checks['global'], r.checks['nodal']):.1e})",
                   ("report", None), "Double-click for the full solver report")
+
+    @staticmethod
+    def _beam_results(parent, r, child) -> None:
+        """Beam results under "Results": the model cut across its longest side (see fea.beam)."""
+        try:
+            b = beam_summary(r)
+        except Exception as exc:                       # never let these hide the other results
+            child(parent, "Beam results: not available", None, str(exc))
+            return
+        ax = b.axis_name
+        nodes = r.mesh.nodes[:, : r.ndim]
+        axis_note = (f"The model is cut across its longest side ({ax}) between every two node "
+                     f"positions, as for a beam along {ax}.")
+
+        def where(node: int) -> str:
+            xyz = units.to_display(nodes[node], "length")
+            return "(" + ", ".join(f"{v:.4g}" for v in xyz) + f") {units.unit('length')}"
+
+        def plain(value: float, quantity: str) -> str:  # 24999.9 N·mm, not 2.5e+04 N·mm
+            v = abs(units.to_display(value, quantity))
+            return units.fmt(value, quantity, min(7, max(4, len(f"{v:.0f}"))))
+
+        m, m_at = b.max_moment
+        v, v_at = b.max_shear
+        at = lambda s: f"{ax} = {units.fmt(s, 'length')}"
+        child(parent, f"Max bending moment {plain(m, 'moment')}", None,
+              f"Largest bending moment, at {at(m_at)}. From the internal forces beyond each cut "
+              f"(equilibrium of one side). {axis_note}")
+        child(parent, f"Max shear force {plain(v, 'force')}", None,
+              f"Largest shear force (the force across the beam, perpendicular to {ax}), at {at(v_at)}. "
+              f"{axis_note}")
+        sx = "σ" + 2 * ax.lower()
+        child(parent, f"Max bending stress ({sx}) {units.fmt(b.bending_stress, 'stress')}",
+              ("results", b.bending_stress_field),
+              f"Largest normal stress along {ax} ({sx}, bending plus any axial part) at "
+              f"{where(b.bending_stress_node)}. Double-click to show {sx}.")
+        src = r.nodal_stress[None] if r.material_stress is None else r.material_stress
+        stress = np.abs(src[:, b.shear_stress_node]).max(axis=0)       # each component's size there
+        comps = {0: ("XY", "XZ"), 1: ("XY", "YZ"), 2: ("XZ", "YZ")}[b.axis]
+        main = max(comps, key=lambda c: abs(stress[["XX", "YY", "ZZ", "YZ", "XZ", "XY"].index(c)]))
+        tau = " and ".join("τ" + c.lower() for c in comps) if r.ndim == 3 else "τxy"
+        child(parent, f"Max transverse shear stress {units.fmt(b.shear_stress, 'stress')}",
+              ("results", f"Stress {main if r.ndim == 3 else 'XY'}"),
+              f"Largest shear stress on a cross-section ({tau} combined) at {where(b.shear_stress_node)}. "
+              "Double-click to show the larger component.")
+        ex = "ε" + 2 * ax.lower()
+        child(parent, f"Max axial strain ({ex}) {b.axial_strain:.4g}", ("results", b.axial_strain_field),
+              f"Largest strain along {ax} at {where(b.axial_strain_node)}. Double-click to show {ex}.")
+        child(parent, f"Max shear strain (γmax) {b.shear_strain:.4g}", None,
+              f"Largest engineering shear strain γmax = ε1 − ε3 (from the principal strains) at "
+              f"{where(b.shear_strain_node)}.")
 
     def _fill_checks(self) -> None:
         self.checks.clear()

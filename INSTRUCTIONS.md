@@ -296,7 +296,17 @@ convergence study **Stop**s after the mesh it is working on and keeps the finest
     **Save HTML...** keeps the page for a report.
   ![Section view with two probes](docs/images/9_section_probe.png)
 - **Sidebar → Results** lists max displacement, max von Mises, min factor of safety,
-  reactions and the equilibrium check.
+  reactions and the equilibrium check, and the **beam results**: max bending moment, max
+  shear force, max bending stress, max transverse shear stress, max axial strain and max shear
+  strain. The model is treated as a beam along its longest side (X for a box 100 long): it is
+  cut across that side at every node position and the forces beyond each cut are added up,
+  as in a hand calculation, so V and M are exact by equilibrium (a cantilever gives V = P and
+  M = P·(L − x) at every cut). Bending stress is the normal stress along the beam (σxx for an
+  X beam), transverse shear stress the shear stress on a cross-section (√(τxy² + τxz²)),
+  axial strain εxx, and shear strain the largest engineering shear strain γmax = ε1 − ε3.
+  Hover over a line to see where the maximum is; double-click the stress or strain lines to
+  colour the model by that component. The largest stresses are often at a support or a point
+  load (a stress concentration), not where beam theory puts them.
 - **Solver report...** gives the full numbers: peaks, reactions, and all equilibrium and
   compatibility checks of the governing equations.
 - **Model view** returns to editing. Changing anything marks the results "out of date";

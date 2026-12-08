@@ -200,6 +200,9 @@ class StaticResult:
     #: ``nodal_stress`` takes the material with the larger von Mises stress.
     material_stress: np.ndarray | None = None
     material_strain: np.ndarray | None = None
+    #: internal nodal forces sum_e integral(B^T sig dV), (n_nodes, ndim): at every node they equal
+    #: the loads, body forces and reactions there (no thermal forces). Used for beam resultants.
+    internal_forces: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         if not self.materials:
@@ -649,6 +652,7 @@ def _equilibrium_checks(res: StaticResult, bs) -> dict:
     nodal = float(np.abs(r[free]).max() / max(np.abs(F).max(), np.abs(res.reactions).max(), 1e-300)) if free.size else 0.0
     # (b) every element: its internal nodal forces f_e = integral B^T sig dV balance
     worst_f = worst_m = 0.0
+    f_int = np.zeros((mesh.n_nodes, ndim))
     for er in res.elements:
         et, conn = er.block.etype, er.block.connectivity
         pts, w = _rule(et)
@@ -660,6 +664,7 @@ def _equilibrium_checks(res: StaticResult, bs) -> dict:
         # (sum of fb_e). Their sum, and their moment, reduce to those of f_e alone, because
         # sum_a N_a = 1 and sum_a x_a N_a = x (isoparametric). So f_e must balance by itself.
         total = np.einsum("eqvi,eqv,eq->ei", B, sig, er.dV).reshape(len(conn), -1, ndim)
+        np.add.at(f_int, conn, total)
         scale = np.abs(total).sum(axis=(1, 2)) + 1e-300
         worst_f = max(worst_f, float((np.linalg.norm(total.sum(axis=1), axis=1) / scale).max()))
         Xc = mesh.nodes[conn][:, :, :ndim] - mesh.nodes[conn][:, :1, :ndim]
@@ -670,6 +675,7 @@ def _equilibrium_checks(res: StaticResult, bs) -> dict:
             m = np.linalg.norm(np.cross(Xc, total).sum(axis=1), axis=1)
         size = np.linalg.norm(Xc, axis=2).max(axis=1) + 1e-300
         worst_m = max(worst_m, float((m / (scale * size)).max()))
+    res.internal_forces = f_int
     # (d) point-wise strong form inside the elements
     interior = _interior_residual(res, bs)
     # Hooke's law: Form B applied to the Form A stresses gives back the strains

@@ -489,6 +489,9 @@ with σzz = 0 or εzz = 0), **von Mises stress and factor of safety** (yield str
 Verified against exact solutions (tests in `tests/test_solver.py`):
 - **Patch tests:** uniform tension is exact to round-off on every element type (tri3/6/10, quad4/8/9, tet4/10, hex8/20/27, wedge6).
 - **Cantilever:** tip deflection within 0.2 % of Timoshenko beam theory.
+- **Beam results** (`tests/test_beam.py`): shear force V = P and bending moment M = P(L − x) at
+  every cut of a cantilever, M = wL²/8 at mid-span of a simply supported beam, and N = F,
+  σ = F/A, ε = F/EA, γmax = (1 + ν)ε for a bar in tension; thermal forces are not section forces.
 - **Hanging bar:** under gravity, the tip deflection matches ρgL²/2E and the reactions equal the weight.
 - **Thick-walled cylinder:** under internal pressure, the radial displacement matches the Lamé solution.
 

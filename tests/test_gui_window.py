@@ -1102,3 +1102,27 @@ def test_export_results_and_show_the_math(window, app, monkeypatch, tmp_path):
     window.show_math()
     assert shown and "k" in shown[0] and p.result.material.name in shown[0]
     assert window.act_math.isEnabled() and window.act_export.isEnabled()
+
+
+def _beam_items(window):
+    tree = [window.tree.topLevelItem(i) for i in range(window.tree.topLevelItemCount())]
+    results = next(it for it in tree if it.text(0) == "Results")
+    kids = [results.child(i) for i in range(results.childCount())]
+    return {" ".join(c.text(0).split()[1:3]): c for c in kids if c.text(0).startswith("Max ")}
+
+
+def test_beam_results_in_the_tree(window, app):
+    _solved_box(window)                        # cantilever 100 mm along X, 1000 N at the free end
+    items = _beam_items(window)
+    for name in ("bending moment", "shear force", "bending stress", "transverse shear", "axial strain",
+                 "shear strain"):
+        assert name in items, name
+    moment = items["bending moment"].text(0)
+    assert "N·mm" in moment and float(moment.split()[3]) == pytest.approx(1000 * 100, rel=0.02)
+    assert float(items["shear force"].text(0).split()[3]) == pytest.approx(1000, rel=1e-6)
+    assert "X = " in items["bending moment"].toolTip(0)
+    for name, shown in (("bending stress", ("Stress XX",)), ("transverse shear", ("Stress XY", "Stress XZ")),
+                        ("axial strain", ("Strain XX",))):
+        window._tree_double_click(_beam_items(window)[name], 0)          # the tree is rebuilt each time
+        app.processEvents()
+        assert window.field_combo.currentText() in shown
